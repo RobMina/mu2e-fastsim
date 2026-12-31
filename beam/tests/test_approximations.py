@@ -1,5 +1,6 @@
 """W1 and W2-W4 approximation levels reach the chains' code paths (beamfastsim.approximations)."""
 import json
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -326,11 +327,12 @@ def test_tsdevice_vacuum_step_level_reaches_the_settings(monkeypatch, tmp_path):
     n = 2
     ref = dict(id=np.arange(n), shard=np.zeros(n), pdg=np.full(n, 13), batch=np.zeros(n), x=np.zeros((n, 3)),
                p=np.ones((n, 3)), t=np.zeros(n))
-    seen = []
+    seen, ds_seen = [], []
 
     def load_chain(*a, **k):
         st = a[7] if len(a) > 7 else k["settings"]
         seen.append((st.vacuum_step_mm, st.vacuum_turn_cap))
+        ds_seen.append(k["ds_prm"].ds)
         raise Reached
     monkeypatch.setattr(dev, "load_chain", load_chain)
     monkeypatch.setattr(dev, "load_references", lambda refs, limit: ref)
@@ -341,9 +343,108 @@ def test_tsdevice_vacuum_step_level_reaches_the_settings(monkeypatch, tmp_path):
         with pytest.raises(Reached):
             dev.main(base + extra)
     assert seen == [(20.0, 0.1), (20.0, 0.1), (20.0, 0.0), (0.0, 0.1), (20.0, 0.0), (0.0, 0.1)]
-    assert BA.W1.select("fast").apply_kwargs({}) == {"vacuum_turn_cap": 0.0}
-    assert BA.W1.select("fidelity").apply_kwargs({}) == {"arm": "stock-ds", "vacuum_step": 0.0}
+    assert ds_seen == [5.0, 5.0, 5.0, 5.0, 10.0, 5.0]     # ds_step: the W1 chain keeps 5 mm at the default level
+    assert BA.W1.select("fast").apply_kwargs({}) == {"vacuum_turn_cap": 0.0, "material_step": 1.0,
+                                                     "eloss_dtype": "float32", "ds": 10.0, "ds_long": 20.0}
+    assert BA.W1.select("fidelity").apply_kwargs({}) == {"arm": "stock-ds", "vacuum_step": 0.0, "ds": 5.0,
+                                                         "ds_long": 0.0}
     assert BA.W1.select("default").apply_kwargs({}) == {}
+
+
+def test_ts_material_step_and_eloss_dtype_levels_reach_the_chain(monkeypatch, tmp_path):
+    """ts_material_step and ts_eloss_dtype: each level reaches the chain the tsdevice CLI builds (the material cap in
+    Settings, the sampling dtype as load_chain's eloss_dtype), the record says the level that ran (a float32 chain
+    samples in float32 at either level, so it records chain; TSDEV_ELOSS_DTYPE=float32 records float32), and both
+    are keywords of the tsdevice bench entry but not of the library entry (tslib.bench_chain refuses TS levels)."""
+    pytest.importorskip("jax")
+    import inspect
+    from beamfastsim import tsdevice as dev, tslib
+    n = 2
+    ref = dict(id=np.arange(n), shard=np.zeros(n), pdg=np.full(n, 13), batch=np.zeros(n), x=np.zeros((n, 3)),
+               p=np.ones((n, 3)), t=np.zeros(n))
+    seen, records = [], []
+
+    def load_chain(*a, **k):
+        st = a[7] if len(a) > 7 else k["settings"]
+        seen.append((st.material_step_mm, k["eloss_dtype"]))
+        raise Reached
+
+    from_args = A.from_args
+
+    def recording(*a, **k):
+        sel = from_args(*a, **k)
+        records.append(sel)
+        return sel
+    monkeypatch.setattr(dev, "load_chain", load_chain)
+    monkeypatch.setattr(dev, "load_references", lambda refs, limit: ref)
+    monkeypatch.setattr(A, "from_args", recording)
+    base = ["--reference", "r", "--gdml", "g", "--field-config", "f", "--offline-root", "o", "--maps", "m",
+            "--ds-geom", "d", "--ds-map", "dm", "--out", str(tmp_path / "o.npz")]
+    runs = [([], "default"), (["--approx", "ts_material_step=coarse"], "default"),
+            (["--approx", "ts_eloss_dtype=float32"], "default"), (["--approx-preset", "fast"], "default"),
+            (["--approx-preset", "fidelity"], "default"), (["--material-step", "0.5"], "default"),
+            (["--approx", "ts_eloss_dtype=float32", "--dtype", "float32"], "default"), ([], "float32")]
+    for extra, env in runs:
+        monkeypatch.setattr(dev, "ELOSS_DTYPE", env)
+        with pytest.raises(Reached):
+            dev.main(base + extra)
+    assert seen == [(0.25, "default"), (1.0, "default"), (0.25, "float32"), (1.0, "float32"), (0.25, "default"),
+                    (0.5, "default"), (0.25, "float32"), (0.25, "float32")]
+    levels = [(r.effective_levels()["ts_material_step"], r.effective_levels()["ts_eloss_dtype"]) for r in records]
+    assert levels == [("fine", "chain"), ("coarse", "chain"), ("fine", "float32"), ("coarse", "float32"),
+                      ("fine", "chain"), ("coarse", "chain"), ("fine", "chain"), ("fine", "float32")]
+    with pytest.raises(SystemExit):        # an explicit option that contradicts the selected level is refused
+        dev.main(base + ["--approx", "ts_material_step=coarse", "--material-step", "0.5"])
+    with pytest.raises(SystemExit):        # a cap of 0 would leave every material step unconverged
+        dev.main(base + ["--material-step", "0"])
+    for name, key in (("ts_material_step", "material_step"), ("ts_eloss_dtype", "eloss_dtype")):
+        a = BA.W1.get(name)
+        assert a.default == a.fidelity and a.fast != a.default and a.default not in a.sets
+        assert key in inspect.signature(dev.bench_chain).parameters
+        assert key not in inspect.signature(tslib.bench_chain).parameters
+    assert BA.W1.get("ts_material_step").sets == {"coarse": {"material_step": 1.0}}
+    assert BA.W1.get("ts_eloss_dtype").sets == {"float32": {"eloss_dtype": "float32"}}
+    assert dev.Settings().material_step_mm == 0.25
+
+
+def test_tsdevice_bench_reads_the_eloss_dtype_only_from_its_keyword(monkeypatch):
+    """The tsdevice bench entries refuse TSDEV_ELOSS_DTYPE (the bench record states the level only from
+    bench_chain(eloss_dtype=)); in a float32 chain both ts_eloss_dtype levels share one chain."""
+    pytest.importorskip("jax")
+    from beamfastsim import tsdevice as dev
+    monkeypatch.setattr(dev, "ELOSS_DTYPE", "float32")
+    with pytest.raises(ValueError, match="TSDEV_ELOSS_DTYPE"):
+        dev.bench_prepare(4)
+    with pytest.raises(ValueError, match="TSDEV_ELOSS_DTYPE"):
+        dev.bench_chain((None, (None,) * 4), eloss_dtype="float32")
+    monkeypatch.setattr(dev, "ELOSS_DTYPE", "default")
+    built = []
+    monkeypatch.setattr(dev, "_BENCH_RESIDENT", {})
+    monkeypatch.setattr(dev, "load_references", lambda refs, limit=None: {})
+    monkeypatch.setattr(dev, "load_chain", lambda *a, **k: built.append(k["eloss_dtype"]) or len(built))
+    for name in ("TSDEV_REFERENCE", "TSDEV_GDML", "TSDEV_FIELD_CONFIG", "TSDEV_OFFLINE_ROOT", "TSDEV_MAPS",
+                 "TSDEV_DS_GEOM", "TSDEV_DS_OFFLINE_ROOT", "TSDEV_DS_MAP"):
+        monkeypatch.setenv(name, "x")
+    for dtype, chains in (("float32", ["default"]), ("float64", ["default", "float32"])):
+        built.clear()
+        monkeypatch.setenv("TSDEV_DTYPE", dtype)
+        assert dev._bench_resident()[1] == 1
+        assert dev._bench_resident(eloss_dtype="default")[1] == 1
+        assert dev._bench_resident(eloss_dtype="float32")[1] == len(chains)
+        assert built == chains
+    # bench_chain builds no chain for the default level, named or not: it runs on the prepared one
+    monkeypatch.setattr(dev, "_bench_resident", lambda *a, **k: pytest.fail("rebuilt the chain"))
+    monkeypatch.setattr(dev, "run_chain", lambda chain, *a: (chain, chain))
+    for kw in ({}, {"eloss_dtype": None}, {"eloss_dtype": "default"}, {"material_step": 0.25}):
+        with pytest.raises(AttributeError):          # the stub chain has no fates: the call reached run_chain
+            dev.bench_chain(("prepared", (1, 2, 3, 4)), **kw)
+    # tslib's prepare (the library replaces the TS stage) does not refuse TSDEV_ELOSS_DTYPE
+    from beamfastsim import tslib
+    monkeypatch.setattr(dev, "ELOSS_DTYPE", "float32")
+    monkeypatch.setattr(dev, "_bench_prepare", lambda n, seed=None: ("chain", "data"))
+    monkeypatch.setattr(tslib, "_bench_library", lambda dtype: "library")
+    with pytest.raises(AttributeError):                  # "chain" has no dtype: reached past the prepare
+        tslib.bench_prepare(4)
 
 
 def test_records_are_json_and_list_the_fixed_approximations():
@@ -359,3 +460,47 @@ def test_records_are_json_and_list_the_fixed_approximations():
 
 def test_fidelity_preset_without_a_response_sets_only_the_wall():
     assert BA.W2.select("fidelity").apply_kwargs({}) == {"complete_outer_wall": True}
+
+
+def test_ds_step_levels_reach_the_w1_bench_entry_and_the_b3_commands():
+    """ds_step: every level's argument is a keyword of the W1 bench entry (tsdevice.bench_chain) and an option of
+    tsdevice and beamfastsim run/point; the default level (platform) takes 10 mm on a CPU device, 5 mm elsewhere, in
+    run/point only."""
+    pytest.importorskip("jax")
+    import inspect
+    from beamfastsim import transport, tsdevice as dev
+    a = BA.W1.get("ds_step")
+    assert a.default == "platform" and a.sets == {"fine": {"ds": 5.0}, "coarse": {"ds": 10.0}}
+    from beamfastsim import tslib
+    assert "ds" in inspect.signature(dev.bench_chain).parameters
+    assert "ds" in inspect.signature(tslib.bench_chain).parameters
+    assert transport.b3_ds_step("cpu") == 10.0 and transport.b3_ds_step("gpu") == 5.0
+    assert transport.b3_ds_step("cuda") == 5.0 and transport.Params().ds == 5.0
+
+
+def test_ds_long_step_levels_reach_the_w1_bench_entry_and_the_b3_commands():
+    """ds_long_step: every level's argument is a keyword of the W1 bench entry (tsdevice.bench_chain); the default
+    level (platform) takes the 20 mm vacuum step on a CPU device and none elsewhere, in run/point only (the W1 chain
+    and transport.Params keep it off)."""
+    pytest.importorskip("jax")
+    import inspect
+    from beamfastsim import transport, tsdevice as dev
+    a = BA.W1.get("ds_long_step")
+    assert a.default == "platform" and a.sets == {"short": {"ds_long": 0.0}, "long": {"ds_long": 20.0}}
+    assert "ds_long" in inspect.signature(dev.bench_chain).parameters
+    assert transport.b3_ds_long("cpu") == 20.0 and transport.b3_ds_long("gpu") == 0.0
+    assert transport.b3_ds_long("cuda") == 0.0 and transport.Params().ds_long == 0.0
+
+
+def test_downstream_workflows_keep_the_5_mm_ds_step():
+    """The cesob, edepana and centuple beam stages call beamfastsim point in-process with --ds 5 --ds-long 0 (the step
+    they were validated with), so the platform levels of ds_step and ds_long_step change B3 alone (read from the
+    sources: centuple needs the tracker)."""
+    import importlib.util
+    import re
+    root = Path(importlib.util.find_spec("beamfastsim").origin).parent
+    for rel in ("cesob.py", "edepana.py", "centuple/__main__.py"):
+        src = (root / rel).read_text()
+        body = src[src.index("def cmd_point(a):"):]
+        body = body[:body.index("beam_main(argv)")]
+        assert re.search(r'"--ds", "5"', body) and re.search(r'"--ds-long", "0"', body), rel

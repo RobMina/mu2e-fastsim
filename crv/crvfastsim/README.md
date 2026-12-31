@@ -56,9 +56,21 @@ Matching is **by truth-particle identity, never by time or distance** (a Mu2e an
 ## 4. Geometry  → `geometry.py`, `crossings.py`
 
 - `from_offline_config(counters)` re-implements `GeometryService/src/CosmicRayShieldMaker.cc` on the Offline counters
-  file. Bar index = creation order (sector → module → layer → counter). A module move is a parameter edit.
+  file. Bar index = creation order (sector → module → layer → counter). A module move is a parameter edit; per-module
+  translations `crs.moduleOffsets<sector>` (the Offline crv-module-alignment geometry) are applied when present.
+- `align.bars` (route R, R1): the same placement as a JAX function of alignment deltas (sector and common offsets,
+  module translations and 6-DOF small-angle rotations, inter-module gaps, per-sector pitch and stagger), equal bit for
+  bit to the geometry of the edited counters file without rotations; a displacement form for float32.
+- `align.chords` (R2): lines → candidate bars (fixed once within a margin) → exact chords through the moved bars, bar-frame
+  entry/exit, along-bar position, distances to both readout ends, times; generic algebra in
+  `hepsimkernels.boxchord_jax`. `align.expected` (R3): the expected response (`response.expected`) on those traced
+  chords, differentiable in the geometry, the response parameters and line offsets together; substep counts frozen.
   `find_counters` resolves `Offline/...` paths through `MU2E_SEARCH_PATH`, the pinned CVMFS release, then the
   laptop mirror.
+- `align.sampled`: the sampled chain (transport → steps → photons → SiPM charges) in the moved geometry of alignment
+  parameters (`bars.moved_geometry`, rotated bars through `CRVGeometry.axes`), with the MSC plane and world side of the
+  nominal geometry and optional common random numbers keyed on event, muon, bar and SiPM ids (`keyed.py`);
+  `runchain --align PARAMS` runs the full chain in a moved geometry.
 - `from_gdml` / `gdml_global_placements` read the Geant4 GDML export (translations only; V0 found no rotations on
   any path to a bar).
 - `crossings.slab_crossings` is the JAX slab method over N tracks × 576 axis-aligned bars (float64 enabled).

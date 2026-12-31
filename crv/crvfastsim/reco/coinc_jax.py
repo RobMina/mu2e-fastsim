@@ -39,9 +39,22 @@ TIERS = ((16, 6, 16384), (32, 8, 8192), (64, 12, 2048), (128, 16, 256), (256, 24
 ONEAPI_SKIP_H = (32,)
 
 
+# Groups per kernel call on a CPU backend. TIERS' groups per call are sized for a GPU; every call is padded to them, so
+# on a CPU a tier with fewer groups computes the padding (16,384 groups at H=16 for a few thousand). Capping the calls
+# keeps one fixed shape per tier. Cluster sums may round with the batch shape (_dispatch_tier; crv/docs/limitations.md);
+# measured on jax 0.11.2 CPU, the outputs were identical with and without the cap (a one-core W5 run, 3,000 events,
+# every output array, both dtypes; the cap test). The cap keys on jax.default_backend(). Capacity files: coinc_hits is
+# per call, so record it on the backend that uses it. None keeps TIERS' batches.
+CPU_GROUPS_PER_CALL = 1024
+
+
 def backend_tiers(tiers):
-    """Tiers usable on the current backend: on oneAPI those with H in ONEAPI_SKIP_H are dropped (rows go one tier up)."""
-    return tuple(t for t in tiers if t[0] not in ONEAPI_SKIP_H) if is_oneapi() else tuple(tiers)
+    """Tiers usable on the current backend: on oneAPI those with H in ONEAPI_SKIP_H are dropped (rows go one tier up);
+    on a CPU each tier's groups per call are capped at CPU_GROUPS_PER_CALL."""
+    tiers = tuple(t for t in tiers if t[0] not in ONEAPI_SKIP_H) if is_oneapi() else tuple(tiers)
+    if CPU_GROUPS_PER_CALL and jax.default_backend() == "cpu":
+        tiers = tuple((h, k, min(int(b), int(CPU_GROUPS_PER_CALL))) for h, k, b in tiers)
+    return tiers
 
 
 def is_oneapi():
@@ -197,6 +210,15 @@ def link_scales(G, P):
     return t_link, maxd0, maxd_f, smax
 
 
+def split_scales(G, P, tables, tt):
+    """(t_link, x_link) of sector type tt for split_blocks: the time scale of link_scales, and in x the largest of the
+    clustering distances and the widened maxDistance (|slope| x the type's layer-stack thickness)."""
+    t_link, maxd0, maxd_f, smax = link_scales(G, P)
+    bars = np.flatnonzero(tables["stype"][np.arange(0, 4 * len(G.sector), 4)] == tt)
+    ys = G.y[bars]
+    return t_link, max(maxd0, maxd_f, smax * (ys.max() - ys.min()))
+
+
 def split_blocks(key, t, x, t_link, x_link, max_iter=16):
     """Refine group ids so that hits are only in one block if they are chained by gaps <= the link scales, alternately
     in time and in x, until stable. Hits in different blocks can never be linked by the finder (exact split)."""
@@ -216,18 +238,125 @@ def split_blocks(key, t, x, t_link, x_link, max_iter=16):
     return key
 
 
+# Device split (block_rows): the link scales are widened by this relative margin, so a gap the device float rounds
+# below a scale is never cut (a coarser split is still exact: blocks are only ever merged, never cut)
+SPLIT_SLACK = 1e-4
+
+
+def split_blocks_device(key, t, x, t_link, x_link, max_iter=16):
+    """split_blocks on the device (jittable; fixed shapes): the same alternating time and x passes until the number of
+    blocks is stable, at most max_iter rounds. key [N] int (group of each hit), t, x [N]. Returns each hit's block id,
+    0 .. blocks - 1, numbered in (key, last-pass order): the blocks of a key are contiguous ids, keys ascending."""
+    n = key.shape[0]
+
+    def one(k, v, lim):
+        o = jnp.lexsort((v, k))
+        ko, vo = k[o], v[o]
+        new = jnp.concatenate([jnp.ones(1, bool), (ko[1:] != ko[:-1]) | (jnp.diff(vo) > lim)])
+        return jnp.zeros(n, jnp.int64).at[o].set(jnp.cumsum(new) - 1)
+
+    def blocks(k):
+        return jnp.max(k) + 1
+
+    def body(state):
+        k, before, _, i = state
+        k = one(one(k, t, t_link), x, x_link)
+        return k, blocks(k), before, i + 1
+
+    k0 = one(key.astype(jnp.int64), jnp.zeros(n, t.dtype), jnp.inf)          # dense ids, as np.unique
+    nb = blocks(k0)
+    k, _, _, _ = jax.lax.while_loop(lambda s: (s[3] < max_iter) & ((s[3] == 0) | (s[1] != s[2])), body,
+                                    (k0, nb, nb, jnp.int64(0)))
+    return k
+
+
+def next_fit(size, cap, rows):
+    """Next-fit packing of units, in order, into rows of cap slots (jittable; static cap and rows): a row takes the
+    following units while their slots fit, a unit is never cut across rows, and a unit larger than cap takes a row of
+    its own (the caller's overflow). size [n] (0: no unit). Built with fixed shapes by binary lifting on the next-row
+    map (no sequential loop over units). Returns each unit's row (rows: beyond the rows; -1: a zero unit
+    before the first unit), its first slot in the row, and the rows the units need (exact, also above rows)."""
+    n = size.shape[0]
+    size = size.astype(jnp.int64)
+    end = jnp.cumsum(size)
+    start = end - size
+    i = jnp.arange(n)
+    # the first unit of the row after one that starts at unit b: the first unit whose end does not fit (after a unit
+    # wider than cap, the next non-empty one: a row never starts on an empty unit)
+    live = jnp.concatenate([jax.lax.cummin(jnp.where(size > 0, i, n), reverse=True), jnp.array([n])])
+    nxt = live[jnp.minimum(jnp.maximum(jnp.searchsorted(end, start + cap, side="right"), i + 1), n)]
+    jumps = [jnp.concatenate([nxt, jnp.array([n])])]                       # n: past the last unit
+    levels = max(int(n).bit_length(), int(rows).bit_length(), 1)
+    for _ in range(levels - 1):
+        jumps.append(jumps[-1][jumps[-1]])
+    any_unit = end[-1] > 0
+    b0 = jnp.argmax(size > 0)                    # the first row starts at the first unit (the next rows at units too)
+    cur, count = b0, jnp.int64(0)
+    for k in reversed(range(levels)):            # the row starts below n: the orbit of b0
+        step = jumps[k][cur]
+        ok = step < n
+        cur, count = jnp.where(ok, step, cur), count + jnp.where(ok, 1 << k, 0)
+    need = jnp.where(any_unit, count + 1, 0)
+    r = jnp.arange(rows + 1)
+    first = jnp.full(rows + 1, b0, jnp.int64)
+    for k in range(levels):                      # the first unit of rows 0 .. rows (rows: the first one beyond)
+        first = jnp.where(((r >> k) & 1) == 1, jumps[k][first], first)
+    first = jnp.where(any_unit, first, n)
+    row = jnp.searchsorted(first, i, side="right") - 1
+    slot = start - start[jnp.minimum(first[jnp.clip(row, 0, rows)], n - 1)]
+    return row, slot, need
+
+
+def block_rows(ev, live, t, x, n_events, t_link, x_link, widths, rows, max_iter=16):
+    """The live hits of events as exact link-blocks (split_blocks_device per event; the host finder's split) packed
+    into hit-capped rows (jittable). widths, rows (static, widths ascending): the tiers' row widths and row counts.
+    Each block goes to the smallest tier whose width holds it (the widest when none does), and each tier's blocks are
+    packed next_fit, in block order, so several blocks (of one event or of several) share a row and a block is never
+    cut across rows. ev [N] (event, 0 .. n_events - 1), live [N], t [N] (hit time with its correction), x [N] (bar x);
+    the hits of a block keep their input order (collection order within the event). Returns per hit: tier (index
+    into widths, -1 not live), row, col (held where row < rows[tier] and col < widths[tier]: a block wider than the
+    widest tier is not held past it), block (the find_dense segment), first (index of the block's first hit), size
+    (the block's hits); and need [tiers] (the rows each tier's blocks need, exact), largest (the largest block)."""
+    N = ev.shape[0]
+    key = jnp.where(live, ev, n_events)
+    # dead hits (other sectors, padding) share one group at zero time and x, so they need no split rounds
+    t, x = jnp.where(live, t, 0), jnp.where(live, x, 0)
+    block = jnp.where(live, split_blocks_device(key, t, x, t_link, x_link, max_iter), N)
+    size = jnp.zeros(N + 1, jnp.int64).at[block].add(1)[:N]               # per block id
+    order = jnp.argsort(block, stable=True)
+    sb = block[order]
+    lead = jnp.searchsorted(sb, sb, side="left")                            # sorted position of each block's first hit
+    off = jnp.zeros(N, jnp.int64).at[order].set(jnp.arange(N) - lead)
+    first = jnp.zeros(N, jnp.int64).at[order].set(order[lead])
+    btier = jnp.minimum(jnp.searchsorted(jnp.asarray(widths, jnp.int64), size, side="left"), len(widths) - 1)
+    b = jnp.minimum(block, N - 1)
+    tier = jnp.where(live, btier[b], -1)
+    row, col, need = jnp.full(N, -1, jnp.int64), jnp.zeros(N, jnp.int64), []
+    for k, (H, G) in enumerate(zip(widths, rows)):
+        r, s, nk = next_fit(jnp.where(btier == k, size, 0), int(H), int(G))
+        here = tier == k
+        row = jnp.where(here, r[b], row)
+        col = jnp.where(here, s[b] + off, col)
+        need.append(nk)
+    return dict(tier=tier, row=row, col=col, block=jnp.where(live, block, -1), first=first,
+                size=jnp.where(live, size[b], 0), need=jnp.stack(need), largest=jnp.max(size))
+
+
 # Connected-component label per hit (smallest hit index of its component, -1 where not valid) of a symmetric boolean
 # adjacency [..., H, H] with the valid diagonal set: reachability by boolean matrix squaring.
 _labels = graph.components
 
 
-def _attach_opposite(lab, kept, filt, comp, idx, bar, sipm, first, t, enabled, window):
-    """Snapshot attachment; O(G H²) storage, with stock seed-order and candidate-order ties."""
+def _attach_opposite(lab, kept, filt, comp, idx, bar, sipm, first, t, enabled, window, sep=None):
+    """Snapshot attachment; O(G H²) storage, with stock seed-order and candidate-order ties. sep [G, H, H] (optional):
+    the hit pairs of one segment (find_dense seg); a hit attaches only within its segment."""
     H = lab.shape[1]
     ordinal = jnp.arange(H)
     side = sipm % 2
     members = kept[:, None, :] & (lab[:, None, :] == ordinal[None, :, None])
     same_bar = bar[:, :, None] == bar[:, None, :]
+    if sep is not None:
+        same_bar = same_bar & sep
     same_side = side[:, :, None] == side[:, None, :]
     occupied = jnp.matmul((same_bar & same_side).astype(jnp.float32),
                           jnp.swapaxes(members.astype(jnp.float32), 1, 2), precision=dprec.TF32_EXACT) > 0
@@ -255,9 +384,10 @@ def _attach_opposite(lab, kept, filt, comp, idx, bar, sipm, first, t, enabled, w
     return jnp.where(selected, chosen_lab, lab), kept | selected
 
 
-@partial(dprec.jit, static_argnames=("ld", "ns", "uniform", "K", "k_tiers", "cluster_slots", "demand"))
+@partial(dprec.jit, static_argnames=("ld", "ns", "uniform", "K", "k_tiers", "cluster_slots", "demand",
+                                                 "windows"))
 def find_dense(valid, idx, side, bar, sipm, first, layer, counter, x, y, t, pe, pos, cut, tp, cu, ld, ns, uniform, K=K_DEFAULT,
-               k_tiers=None, cluster_slots=0, demand=False):
+               k_tiers=None, cluster_slots=0, demand=False, windows=0, seg=None):
     """One sector type, [G, H] hits -> per-hit cluster label (root hit, -1 = no cluster) and per-root properties.
     cut [G, H, len(CUT_COLS)]: each hit's sector cuts; cu [len(CUT_COLS)]: the shared cuts when `uniform`;
     tp [len(TP_COLS)]: type-level settings. Static: ld (length axis), ns (combination sizes that can be needed),
@@ -270,7 +400,18 @@ def find_dense(valid, idx, side, bar, sipm, first, layer, counter, x, y, t, pe, 
     adds, per row, slot_demand: the slots the row needs (the largest slot count of a filtered hit's (side, layer), or
     of a clustered hit's (cluster, layer) with cluster_slots), and cluster_demand: the first-stage clusters with hits
     in two or more layers (cluster_slots only; else 0). overflow is slot_demand > K, or cluster_demand >
-    cluster_slots."""
+    cluster_slots.
+    windows W > 0 (exclusive with cluster_slots; K is then unused): the combinations are enumerated from each filtered
+    hit as their earliest member (by time, then index), over the hits of its first-stage cluster in the other layers
+    that are at most the coincidence time window later (W per layer). A passing combination spans at most that window,
+    so it is enumerated once, with the same members, slopes and widths: the same outputs as the slot modes, with no
+    bound on the hits per (side or cluster, layer) or on the clusters per row; the cost is n x H x W^(n-1) per
+    combination of n layers (each position takes the anchors of its layer). slot_demand is then the largest window
+    a hit needs; overflow is slot_demand > W. k_tiers then gives the smaller window counts.
+    seg [G, H] (optional, int; None leaves the program as it was): the segment of each hit. Hits of different segments
+    are never linked (filterHits, both clusterings, the opposite-side attachment; the combinations stay inside a
+    first-stage cluster), so a row holding several exact link-blocks (block_rows), of one event or of several, gives
+    each block the clusters of a row of its own. The slot and window demands are the row's (the largest)."""
     max_dt, p0, p1, both, v, mti, toff, attach = (tp[i] for i in range(len(TP_COLS)))
     both = both > 0.5
     src = cu if uniform else cut
@@ -280,6 +421,9 @@ def find_dense(valid, idx, side, bar, sipm, first, layer, counter, x, y, t, pe, 
     Gn, H = valid.shape
     I = jnp.eye(H, dtype=bool)
     vv = valid[:, :, None] & valid[:, None, :]
+    sep = None if seg is None else seg[:, :, None] == seg[:, None, :]
+    if sep is not None:
+        vv = vv & sep
     dx = jnp.abs(x[:, :, None] - x[:, None, :])
     dtt = jnp.abs(t[:, :, None] - t[:, None, :])
     same_side = side[:, :, None] == side[:, None, :]
@@ -294,6 +438,8 @@ def find_dense(valid, idx, side, bar, sipm, first, layer, counter, x, y, t, pe, 
     # first clustering per side: |dx| <= initialMaxDistance, |dt| < maxTimeDifference
     ff = filt[:, :, None] & filt[:, None, :]
     A1 = ff & same_side & (((dx <= pair(maxd0_h)) & (dtt < max_dt)) | I)
+    if sep is not None:
+        A1 = A1 & sep
     comp = _labels(A1, filt)
     if not uniform:   # coincidence layers required in each first-stage cluster: min and max over its hits
         same_c = filt[:, :, None] & filt[:, None, :] & (comp[:, :, None] == comp[:, None, :])
@@ -301,7 +447,24 @@ def find_dense(valid, idx, side, bar, sipm, first, layer, counter, x, y, t, pe, 
         nmax = jnp.max(jnp.where(same_c, ncl_h[:, None, :], -1.0), -1)
     before = jnp.arange(H)[None, None, :] < jnp.arange(H)[None, :, None]
     same_layer = layer[:, :, None] == layer[:, None, :]
-    if cluster_slots:
+    if windows:
+        if cluster_slots:
+            raise ValueError("find_dense windows and cluster_slots are exclusive")
+        # window of each anchor a: the filtered hits h of its first-stage cluster in another layer, later than a (time,
+        # then index) by at most the coincidence window (per-hit cuts: the row's largest); slot = rank in (a, layer)
+        hidx = jnp.arange(H)
+        dt_ah = t[:, None, :] - t[:, :, None]
+        later = (dt_ah > 0) | ((dt_ah == 0) & (hidx[None, None, :] > hidx[None, :, None]))
+        tw = cmax_dt if uniform else jnp.max(jnp.where(filt, cmax_dt, -jnp.inf), -1)[:, None, None]
+        same_c = filt[:, :, None] & filt[:, None, :] & (comp[:, :, None] == comp[:, None, :])
+        cand = same_c & ~same_layer & later & ~(dt_ah > tw)
+        slot = sum(jnp.where(layer[:, None, :] == l, jnp.cumsum(cand & (layer == l)[:, None, :], -1) - 1, 0)
+                   for l in range(C.N_LAYERS))
+        overflow = jnp.any(cand & (slot >= windows), (1, 2))
+        put = filt
+        slot_demand = jnp.max(jnp.where(cand, slot + 1, 0), (1, 2))
+        cluster_demand = jnp.zeros_like(slot_demand)
+    elif cluster_slots:
         # slot of each filtered hit within its (first-stage cluster, layer); the clusters with hits in two or more
         # layers are numbered by root hit (comp is the smallest member index, so each cluster has one root)
         if min(ns) < 2:
@@ -327,6 +490,48 @@ def find_dense(valid, idx, side, bar, sipm, first, layer, counter, x, y, t, pe, 
         slot_demand = jnp.max(jnp.where(filt, slot + 1, 0), -1)
         cluster_demand = jnp.zeros_like(slot_demand)
 
+    def check(n, X, Y, T, ok, A_, first, g):
+        """The coincidence test of combinations of n layers, positions in layer order (X, Y, T, ok broadcast to the
+        combination shape): each position's widened distance, -inf where the combination fails. A_(a): the slot
+        attribute a at each position; first(a): a at any position (nmin/nmax: constant in a first-stage cluster);
+        g: the per-hit cut attributes of the slots (sdt, slo, shi, smsd, sncl, snmin, snmax; None with uniform
+        cuts)."""
+        tmax, tmin = T[0], T[0]
+        for p in range(1, n):
+            tmax, tmin = jnp.maximum(tmax, T[p]), jnp.minimum(tmin, T[p])
+        if uniform:
+            c_dt, c_lo, c_hi, msd = cmax_dt, lo_h, hi_h, msd_h
+        else:
+            red = lambda f, xs: functools.reduce(f, xs)
+            c_dt, c_lo, c_hi, msd = (red(f, A_(g[a])) for f, a in ((jnp.maximum, "sdt"), (jnp.minimum, "slo"),
+                                                                   (jnp.maximum, "shi"), (jnp.maximum, "smsd")))
+            # this combination size is checked for the cluster (nmin/nmax) and not every hit asks for more layers
+            nmn, nmx = first(g["snmin"]), first(g["snmax"])
+            need = (nmn == 2) if n == 2 else ((nmn <= 3) & (nmx >= 3)) if n == 3 else (nmx == 4)
+            ok = ok & need & ~red(jnp.logical_and, [c > n for c in A_(g["sncl"])])
+        ok = ok & ~(tmax - tmin > c_dt)
+        S = []
+        for p in range(n - 1):
+            s = (X[p + 1] - X[p]) / jnp.where(Y[p + 1] == Y[p], 1.0, Y[p + 1] - Y[p])
+            ok = ok & ~((s < c_lo) | (s > c_hi))
+            S.append(s)
+        if n > 2:
+            ok = ok & ~(jnp.abs(S[0] - S[1]) > msd)
+        if n > 3:
+            ok = ok & ~((jnp.abs(S[0] - S[2]) > msd) | (jnp.abs(S[1] - S[2]) > msd))
+        rank = [sum(((X[q] < X[p]) | ((X[q] == X[p]) & (q < p))).astype(jnp.int64) for q in range(n) if q != p)
+                for p in range(n)]
+        ws = []
+        for p in range(n):
+            w = jnp.zeros_like(ok, dtype=dprec.FLOAT)
+            for q in range(n):
+                if q == p:
+                    continue
+                w = jnp.maximum(w, jnp.where(rank[q] == rank[p] + 1, X[q] - X[p], 0.0))
+                w = jnp.maximum(w, jnp.where(rank[q] == rank[p] - 1, X[p] - X[q], 0.0))
+            ws.append(jnp.where(ok, jnp.broadcast_to(w, ok.shape), -jnp.inf))
+        return ws
+
     def widths(Kc):
         """Each filtered hit's widened distance from the coincidence combinations (-inf: in none passing), with the
         slot table [G, U, 4, Kc] -> hit index (H = empty), U the sides or the first-stage clusters. Any Kc at least the
@@ -340,8 +545,11 @@ def find_dense(valid, idx, side, bar, sipm, first, layer, counter, x, y, t, pe, 
         sx, sy, st_ = pad(x, 0.0)[gi, tab], pad(y, 0.0)[gi, tab], pad(t, 0.0)[gi, tab]
         sc, sv = pad(comp, -2)[gi, tab], tab < H
         if not uniform:
-            sdt, slo, shi, smsd, sncl = (pad(a, 0.0)[gi, tab] for a in (cmax_dt, lo_h, hi_h, msd_h, ncl_h))
-            snmin, snmax = pad(nmin, 99.0)[gi, tab], pad(nmax, -1.0)[gi, tab]
+            g = dict(zip(("sdt", "slo", "shi", "smsd", "sncl"),
+                         (pad(a, 0.0)[gi, tab] for a in (cmax_dt, lo_h, hi_h, msd_h, ncl_h))))
+            g.update(snmin=pad(nmin, 99.0)[gi, tab], snmax=pad(nmax, -1.0)[gi, tab])
+        else:
+            g = None
         wid = jnp.full((Gn, U, C.N_LAYERS, Kc), -jnp.inf)
         for layers in (c for n_ in ns for c in combinations(range(C.N_LAYERS), n_)):
             n = len(layers)
@@ -356,52 +564,73 @@ def find_dense(valid, idx, side, bar, sipm, first, layer, counter, x, y, t, pe, 
             ok = at(sv, 0, layers[0])
             for p in range(1, n):
                 ok = ok & at(sv, p, layers[p]) & (at(sc, p, layers[p]) == at(sc, 0, layers[0]))
-            tmax, tmin = T[0], T[0]
-            for p in range(1, n):
-                tmax, tmin = jnp.maximum(tmax, T[p]), jnp.minimum(tmin, T[p])
-            if uniform:
-                c_dt, c_lo, c_hi, msd = cmax_dt, lo_h, hi_h, msd_h
-            else:
-                A_ = lambda a: [at(a, p, l) for p, l in enumerate(layers)]
-                red = lambda f, xs: functools.reduce(f, xs)
-                c_dt, c_lo, c_hi, msd = (red(f, A_(a)) for f, a in ((jnp.maximum, sdt), (jnp.minimum, slo),
-                                                                    (jnp.maximum, shi), (jnp.maximum, smsd)))
-                # this combination size is checked for the cluster (nmin/nmax) and not every hit asks for more layers
-                nmn, nmx = at(snmin, 0, layers[0]), at(snmax, 0, layers[0])
-                need = (nmn == 2) if n == 2 else ((nmn <= 3) & (nmx >= 3)) if n == 3 else (nmx == 4)
-                ok = ok & need & ~red(jnp.logical_and, [c > n for c in A_(sncl)])
-            ok = ok & ~(tmax - tmin > c_dt)
-            S = []
-            for p in range(n - 1):
-                s = (X[p + 1] - X[p]) / jnp.where(Y[p + 1] == Y[p], 1.0, Y[p + 1] - Y[p])
-                ok = ok & ~((s < c_lo) | (s > c_hi))
-                S.append(s)
-            if n > 2:
-                ok = ok & ~(jnp.abs(S[0] - S[1]) > msd)
-            if n > 3:
-                ok = ok & ~((jnp.abs(S[0] - S[2]) > msd) | (jnp.abs(S[1] - S[2]) > msd))
-            rank = [sum(((X[q] < X[p]) | ((X[q] == X[p]) & (q < p))).astype(jnp.int64) for q in range(n) if q != p)
-                    for p in range(n)]
+            ws = check(n, X, Y, T, ok, lambda a: [at(a, p, l) for p, l in enumerate(layers)],
+                       lambda a: at(a, 0, layers[0]), g)
             for p, l in enumerate(layers):
-                w = jnp.zeros_like(ok, dtype=dprec.FLOAT)
-                for q in range(n):
-                    if q == p:
-                        continue
-                    w = jnp.maximum(w, jnp.where(rank[q] == rank[p] + 1, X[q] - X[p], 0.0))
-                    w = jnp.maximum(w, jnp.where(rank[q] == rank[p] - 1, X[p] - X[q], 0.0))
-                w = jnp.where(ok, jnp.broadcast_to(w, ok.shape), -jnp.inf)
                 axes = tuple(2 + q for q in range(n) if q != p)
-                red = jnp.max(w, axis=axes).reshape(Gn, U, Kc)
+                red = jnp.max(ws[p], axis=axes).reshape(Gn, U, Kc)
                 wid = wid.at[:, :, l, :].max(red)
         return jnp.where(put, wid.reshape(Gn, -1)[jnp.arange(Gn)[:, None], jnp.minimum(flat, U * C.N_LAYERS * Kc - 1)],
                        -jnp.inf)
 
-    if k_tiers:   # the smallest slot count holding every filtered hit of this call (see K_TIERS)
-        tiers = tuple(sorted({min(int(k), K) for k in k_tiers} | {K}))
-        need = jnp.max(jnp.where(put, slot + 1, 0))
-        hw = jax.lax.switch(jnp.searchsorted(jnp.asarray(tiers), need), [partial(widths, k) for k in tiers])
+    def window_widths(Wc):
+        """widths() of the windows mode: the window table [G, H anchors, 4, Wc] -> hit index (H = empty); each
+        combination of n layers holds its anchor on one position and window slots on the others. Any Wc at least the
+        largest window gives the same widths."""
+        use = cand & (slot < Wc)
+        flat = jnp.where(use, (hidx[None, :, None] * C.N_LAYERS + layer[:, None, :]) * Wc + slot, H * C.N_LAYERS * Wc)
+        tab = jnp.full((Gn, H * C.N_LAYERS * Wc + 1), H, jnp.int64)
+        tab = tab.at[jnp.arange(Gn)[:, None, None], flat].set(jnp.broadcast_to(hidx[None, None, :], flat.shape))
+        tab = tab[:, :-1].reshape(Gn, H, C.N_LAYERS, Wc)
+        pad = lambda a, f: jnp.concatenate([a, jnp.full((Gn, 1), f, a.dtype)], 1)
+        gi = jnp.arange(Gn)[:, None, None, None]
+        wx, wy, wt, wv = pad(x, 0.0)[gi, tab], pad(y, 0.0)[gi, tab], pad(t, 0.0)[gi, tab], tab < H
+        hit = dict(x=x, y=y, t=t)
+        if not uniform:
+            hit.update(sdt=cmax_dt, slo=lo_h, shi=hi_h, smsd=msd_h, sncl=ncl_h, snmin=nmin, snmax=nmax)
+            win = dict(zip(("sdt", "slo", "shi", "smsd", "sncl"),
+                           (pad(a, 0.0)[gi, tab] for a in (cmax_dt, lo_h, hi_h, msd_h, ncl_h))))
+            win.update(snmin=pad(nmin, 99.0)[gi, tab], snmax=pad(nmax, -1.0)[gi, tab])
+        wid = jnp.full((Gn, H + 1), -jnp.inf)
+        g3 = jnp.arange(Gn)[:, None, None]
+        for layers in (c for n_ in ns for c in combinations(range(C.N_LAYERS), n_)):
+            n = len(layers)
+            for pa, la in enumerate(layers):   # the anchor's position
+
+                def at(name, p, l, pa=pa, n=n):   # [G, H, 1.., Wc, ..1] (window) or [G, H, 1..] (anchor)
+                    if p == pa:
+                        return hit[name].reshape([Gn, H] + [1] * n)
+                    shp = [Gn, H] + [1] * n
+                    shp[2 + p] = Wc
+                    return (wv if name == "v" else win[name] if name in win_names else
+                            dict(x=wx, y=wy, t=wt)[name])[:, :, l, :].reshape(shp)
+                X = [at("x", p, l) for p, l in enumerate(layers)]
+                Y = [at("y", p, l) for p, l in enumerate(layers)]
+                T = [at("t", p, l) for p, l in enumerate(layers)]
+                ok = (filt & (layer == la)).reshape([Gn, H] + [1] * n)
+                for p, l in enumerate(layers):
+                    if p != pa:
+                        ok = ok & at("v", p, l)
+                ws = check(n, X, Y, T, ok, lambda a: [at(a, p, l) for p, l in enumerate(layers)],
+                           lambda a: at(a, pa, la), None if uniform else {k: k for k in win_names})
+                for p, l in enumerate(layers):
+                    if p == pa:
+                        wid = wid.at[:, :H].max(jnp.max(ws[p], axis=tuple(range(2, 2 + n))))
+                    else:
+                        axes = tuple(2 + q for q in range(n) if q != p)
+                        red = jnp.max(ws[p], axis=axes).reshape(Gn, H, Wc)
+                        wid = wid.at[g3, tab[:, :, l, :]].max(red)
+        return jnp.where(filt, wid[:, :H], -jnp.inf)
+
+    win_names = () if uniform else ("sdt", "slo", "shi", "smsd", "sncl", "snmin", "snmax")
+    fill, cap = (window_widths, windows) if windows else (widths, K)
+    if k_tiers:   # the smallest slot (window) count holding every filtered hit of this call (see K_TIERS)
+        tiers = tuple(sorted({min(int(k), cap) for k in k_tiers} | {cap}))
+        need = (jnp.max(jnp.where(cand & (slot < cap), slot + 1, 0)) if windows else
+                jnp.max(jnp.where(put, slot + 1, 0)))
+        hw = jax.lax.switch(jnp.searchsorted(jnp.asarray(tiers), need), [partial(fill, k) for k in tiers])
     else:
-        hw = widths(K)
+        hw = fill(cap)
     kept = put & (hw > -jnp.inf)
     maxd = jnp.maximum(maxdf_h, hw)
     # final clustering across both readout sides
@@ -409,9 +638,11 @@ def find_dense(valid, idx, side, bar, sipm, first, layer, counter, x, y, t, pe, 
     mt = max_dt + jnp.where(both & ~same_side, 2.0 * (p1 - p0) / 2.0 / v, 0.0)
     md = jnp.maximum(maxd[:, :, None], maxd[:, None, :])
     A2 = kk & (((dx <= md) & (dtt < mt)) | I)
+    if sep is not None:
+        A2 = A2 & sep
     lab = _labels(A2, kept)
     lab, kept = _attach_opposite(lab, kept, filt, comp, idx, bar, sipm, first, t,
-                                 both & (attach > 0.5), max_dt + 2.0 * (p1 - p0) / 2.0 / v)
+                                 both & (attach > 0.5), max_dt + 2.0 * (p1 - p0) / 2.0 / v, sep)
     # clusterProperties per root
     M = (lab[:, None, :] == jnp.arange(H)[None, :, None]) & kept[:, None, :]
     Mf = M.astype(dprec.FLOAT)
@@ -600,10 +831,7 @@ def _groups(tt, P, ev, idx, bar, sipm, time, pe, seq, G, tables, cfg, split, spl
     big = cnt[inv] > split_min
     gid = inv.astype(np.int64)
     if big.any():
-        t_link, maxd0, maxd_f, smax = link_scales(G, P)
-        bars = np.flatnonzero(tables["stype"][np.arange(0, 4 * len(G.sector), 4)] == tt)
-        ys = G.y[bars]
-        x_link = max(maxd0, maxd_f, smax * (ys.max() - ys.min()))
+        t_link, x_link = split_scales(G, P, tables, tt)
         bs = sel[big]
         blk = split_blocks(e[big], time[bs] + tables["tcorr"][ch[bs]], G.x[bar[bs]], t_link, x_link)
         gid[big] = len(ue) + blk

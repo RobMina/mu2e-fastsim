@@ -400,9 +400,118 @@ def test_coincidence_cluster_slot_tiers_equal_side_slots(setup):
     c, errors = run(exact.clusters, pulses, timing, exact.assets)
     assert not any(errors.values()), errors
     np.testing.assert_array_equal(np.asarray(c["pe"]), np.asarray(a["pe"]))
-    for bad in ([[2, 6, 8]], [[2, 6, 0, 8]], [[2, 6, 8, 0]], [[2, 6, 8, 8, 1]]):
+    for bad in ([[2, 6, 0]], [[2, 6, 0, 8]], [[2, 6, 8, 0]], [[2, 6, 8, 8, 1]]):
         with pytest.raises(ValueError, match="coinc_tiers"):
             adapter(setup, capacity(coinc_hits=4, coinc_tiers=bad))
+
+
+def test_coincidence_window_tiers_equal_side_slots(setup):
+    """coinc_tiers [events, hits, windows]: the tier rows enumerate their combinations over time windows (find_dense
+    windows), giving the clusters of the per-(side, layer) tiers exactly; clusters(report=True) gives the windows each
+    tier's rows need (coinc_tier_<k>_slots) and no clusters; at that demand the clusters are unchanged."""
+    events = [3, 7, 0, 5, 2, 8]
+    _, timing = inputs(events=len(events))
+    pulses = _pulses_per_event(events)
+    pulses["time"][sum(events[:5]) + 4:sum(events)] += 200.    # event 5: SiPM-1 pulses 200 ns later, a second cluster
+    side = adapter(setup, capacity(coinc_hits=4, coinc_tiers=[[2, 6], [2, 8]]))
+    win = adapter(setup, capacity(coinc_hits=4, coinc_tiers=[[2, 6, 8], [2, 8, 8]]))
+    assert win.metadata["coinc_tiers"] == [[2, 6, 8], [2, 8, 8]]
+    reported = lambda model: (lambda p, t, a: model.clusters(p, t, a, report=True))   # noqa: E731
+    a, ea = run(reported(side), pulses, timing, side.assets)
+    b, eb = run(reported(win), pulses, timing, win.assets)
+    assert not any(ea.values()) and not any(eb.values()), (ea, eb)
+    ua, ub = a.pop("usage"), b.pop("usage")
+    assert a.keys() == b.keys() and int(np.asarray(a["mask"]).sum()) > 0
+    for name in a:
+        np.testing.assert_array_equal(np.asarray(a[name]), np.asarray(b[name]), err_msg=name)
+    need = {k: int(np.asarray(ub[k])) for k in ("coinc_tier_1_slots", "coinc_tier_2_slots", "coinc_tier_1_clusters",
+                                                 "coinc_tier_2_clusters")}
+    assert need["coinc_tier_2_slots"] >= 1 and need["coinc_tier_1_clusters"] == need["coinc_tier_2_clusters"] == 0
+    exact = adapter(setup, capacity(coinc_hits=4, coinc_tiers=[[2, 6, max(need["coinc_tier_1_slots"], 1)],
+                                                               [2, 8, need["coinc_tier_2_slots"]]]))
+    c, errors = run(exact.clusters, pulses, timing, exact.assets)
+    assert not any(errors.values()), errors
+    for name in a:
+        np.testing.assert_array_equal(np.asarray(c[name]), np.asarray(a[name]), err_msg=name)
+
+
+def _pulses_in_blocks(blocks):
+    """Pulses per event in blocks (blocks[e]: the hits of each block of event e): a block's pulses on the four bars
+    (both SiPMs), 2 ns apart, 12 PE each; the blocks of an event 100 ns apart, beyond every link of the finder."""
+    ev, bar, sipm, idx, time = [], [], [], [], []
+    for e, sizes in enumerate(blocks):
+        i = 0
+        for b, n in enumerate(sizes):
+            for j in range(n):
+                ev.append(e); bar.append(j % 4); sipm.append((j // 4) % 2); idx.append(i)    # noqa: E702
+                time.append(300. + 100. * b + 2. * j)
+                i += 1
+    n = len(ev) + 1     # one dead entry
+    return dict(mask=np.r_[np.ones(len(ev), bool), False], ev=np.r_[ev, 0], bar=np.r_[bar, 0], sipm=np.r_[sipm, 0],
+                seq=np.zeros(n, int), idx=np.r_[idx, 0], time=np.r_[time, 0.], pe=np.full(n, 12.),
+                reflected=np.zeros(n, bool))
+
+
+# Events 1, 3 and 5 (14, 13 and 16 hits) are wider than any row of the block tiers [[6, 6, 8], [2, 8, 8]]. Their
+# blocks of at most 6 hits fill the 6-hit rows next-fit in block order: [5], [3] (5 + 3 > 6), [6], [3, 3], [2],
+# [5 (event 3), 1 (event 5)]; the 7 and 8 of event 5 take the two 8-hit rows. Events 0 and 4 stay in the
+# [batch, coinc_hits] buffer.
+BLOCKS = [[3], [5, 3, 6], [], [3, 3, 2, 5], [2], [7, 1, 8]]
+
+
+@pytest.mark.parametrize("centred", [False, True])
+def test_coincidence_block_rows_equal_event_rows(setup, monkeypatch, centred):
+    """coinc_rows "blocks": the events above coinc_hits are split into their link-blocks and packed into the window
+    tiers' rows (several blocks, of one event or of two, per row; a block that does not fit a row's remaining slots
+    starts the next row, whole): the clusters, member columns and order of event rows wide enough for every event, and
+    the NumPy finder's clusters. centred: the reduced-precision centring (each block on its first hit) in this
+    process's device float. clusters(report=True) gives the rows each tier's blocks need and the largest block; rows
+    short of that need flag crv_coinc_tier_events, a block wider than the widest tier flags crv_coinc_hits; the option
+    needs window tiers."""
+    monkeypatch.setattr(D.dprec, "SINGLE", centred)
+    _, timing = inputs(events=len(BLOCKS))
+    pulses = _pulses_in_blocks(BLOCKS)
+    caps = lambda **c: capacity(coinc_hits=4, cluster_fields="on", **c)                   # noqa: E731
+    wide = adapter(setup, caps(coinc_tiers=[[3, 18, 8]]))
+    packed = adapter(setup, caps(coinc_tiers=[[6, 6, 8], [2, 8, 8]], coinc_rows="blocks"))
+    assert packed.metadata["coinc_rows"] == "blocks" and "coinc_rows" not in wide.metadata
+    reported = lambda model: (lambda p, t, a: model.clusters(p, t, a, report=True))   # noqa: E731
+    a, ea = run(reported(wide), pulses, timing, wide.assets)
+    b, eb = run(reported(packed), pulses, timing, packed.assets)
+    assert not any(ea.values()) and not any(eb.values()), (ea, eb)
+    a.pop("usage")
+    need = {k: int(np.asarray(v)) for k, v in b.pop("usage").items()
+            if k in ("coinc_max_hits", "coinc_tier_1_events", "coinc_tier_2_events")}
+    assert need == {"coinc_max_hits": 8, "coinc_tier_1_events": 6, "coinc_tier_2_events": 2}, need
+    ka, kb = np.flatnonzero(a["mask"]), np.flatnonzero(b["mask"])
+    assert len(ka) == len(kb) and set(np.asarray(b["ev"])[kb]) >= {1, 3, 5}
+    for name in ("ev", "sectortype", "poscalc", "nhits"):
+        np.testing.assert_array_equal(np.asarray(b[name])[kb], np.asarray(a[name])[ka], err_msg=name)
+    for name in ("pe", "time", "x", "y", "z", "tstart", "tend", "pe_layer", "pe_side"):
+        np.testing.assert_allclose(np.asarray(b[name])[kb], np.asarray(a[name])[ka], rtol=1e-5, atol=1e-5,
+                                   err_msg=name)
+    geometry = CO.sector_geom(setup[0], setup[3])
+    expected = []
+    for ev in range(len(BLOCKS)):
+        selected = pulses["mask"] & (pulses["ev"] == ev)
+        p = {k: v[selected] for k, v in pulses.items() if k not in ("mask", "ev")}
+        expected.extend((ev, c) for c in CO.find_event(p, geometry, setup[1].status, packed.fcfg))
+    expected.sort(key=lambda r: (r[0], r[1]["avgtime"]))
+    order = kb[np.lexsort((np.asarray(b["time"])[kb], np.asarray(b["ev"])[kb]))]
+    assert len(order) == len(expected)
+    for row, (ev, c), r in zip(order, expected, _member_reference(pulses, expected)):
+        assert b["ev"][row] == ev and b["nhits"][row] == r["nhits"]
+        np.testing.assert_allclose([b["pe"][row], b["time"][row], b["tstart"][row], b["tend"][row]],
+                                   [c["pe"], c["avgtime"], r["tstart"], r["tend"]], rtol=1e-5)
+    short = adapter(setup, caps(coinc_tiers=[[5, 6, 8], [2, 8, 8]], coinc_rows="blocks"))
+    out, errors = run(reported(short), pulses, timing, short.assets)
+    assert errors["crv_coinc_tier_events"] and not errors["crv_coinc_hits"]
+    assert int(np.asarray(out["usage"]["coinc_tier_1_events"])) == 6
+    out, errors = run(reported(packed), _pulses_in_blocks([[9, 3]]), inputs(events=1)[1], packed.assets)
+    assert errors["crv_coinc_hits"] and int(np.asarray(out["usage"]["coinc_max_hits"])) == 9
+    for rows, tiers in (("blocks", [[2, 6]]), ("blocks", [[2, 6, 8, 8]]), ("blocks", None), ("rows", [[2, 6, 8]])):
+        with pytest.raises(ValueError, match="coinc_rows"):
+            adapter(setup, capacity(coinc_hits=4, coinc_rows=rows, **({"coinc_tiers": tiers} if tiers else {})))
 
 
 FIELDS = ("tstart", "tend", "nhits", "pe_layer", "pe_side")
@@ -849,6 +958,48 @@ def test_pulse_model_option_default_and_validation(setup):
                                                         jax.tree_util.tree_leaves(outs[2]["pulses"])))
     with pytest.raises(ValueError, match="pulse_model"):
         adapter(setup, {**cap, "pulse_model": "gauss"})
+
+
+def test_sipm_model_expected_option(setup):
+    """sipm_model "pixel" is the default and changes nothing (no metadata entry, the same outputs); "expected" (an
+    approximation) is recorded in the metadata, gives each fired hit charge capacitance x overvoltage x PE with PE >= 1
+    and no SiPM overflow, runs the whole chain, and keeps the total PE of the pixel model within its statistics (no
+    saturation at these occupancies); other names are refused.
+
+    photons 512: the helper's 128 overflows on some of the keys drawn here, in both dtypes."""
+    cap = capacity(photons=512)
+    dense, explicit = adapter(setup, cap), adapter(setup, {**cap, "sipm_model": "pixel"})
+    approx = adapter(setup, {**cap, "sipm_model": "expected"})
+    assert dense.sipm_model == explicit.sipm_model == "pixel" and "sipm_model" not in dense.metadata
+    assert explicit.metadata == dense.metadata and "sipm_live" not in dense.assets
+    assert approx.metadata["sipm_model"] == "expected"
+    live = np.asarray(approx.assets["sipm_live"])
+    assert live.shape == (2,) and np.all((live > 0.5) & (live <= 1))
+    collection, timing = inputs()
+    key = jax.random.key(29)
+    outs = []
+    for model in (dense, explicit, approx):
+        out, err = run(model.apply, collection, timing, model.assets, key)
+        assert not any(bool(v) for v in err.values()), err
+        outs.append(out)
+    for a, b in zip(jax.tree_util.tree_leaves(outs[0]), jax.tree_util.tree_leaves(outs[1])):
+        np.testing.assert_array_equal(a, b)
+    assert outs[2]["digis"]["mask"].sum() > 0 and outs[2]["pulses"]["mask"].sum() > 0
+    s = setup[2].sipm
+    totals = [0.0, 0.0]
+    for i, model in enumerate((dense, approx)):
+        for seed in range(8):   # one program per model: the key is an argument
+            q, err = run(model.charges, collection, timing, model.assets, jax.random.key(31 + seed))
+            assert not any(bool(v) for v in err.values()), err
+            m = q["mask"]
+            totals[i] += float(q["pe"][m].sum())
+            if model is approx:
+                assert np.all(q["pe"][m] >= 1)
+                np.testing.assert_allclose(q["charge"][m], s.capacitance * s.overvoltage * q["pe"][m], rtol=1e-5)
+    assert totals[0] > 50, totals
+    assert abs(totals[1] / totals[0] - 1) < 0.3, totals
+    with pytest.raises(ValueError, match="sipm_model"):
+        adapter(setup, {**cap, "sipm_model": "mean"})
 
 
 def test_substep_blocks_flag_overflow(setup):

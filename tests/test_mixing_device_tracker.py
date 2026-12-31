@@ -95,6 +95,15 @@ def evaluate(model, rows, times, seed=3):
     return {name: value[output["mask"]] for name, value in output.items() if name != "mask"}, errors
 
 
+def _atol(name):
+    """Output tolerance: 1e-6 (digitised integers match); in the float32 tracker mode analog times agree to float32
+    rounding of the per-straw relative time, which a different padded width or summation order can move (measured
+    1.9e-6 ns, one ulp of a ~20 ns relative time; 1e-5 ns is ANALOG_NS of test_mixing_device_tracker_float32 and covers
+    one ulp below 128 ns, the range of these tests' straws; the TDC LSB is 19.5 ps)."""
+    from trkfastsim import devfloat as df
+    return 1e-5 if df.SINGLE and name == "t_analog" else 1e-6
+
+
 @pytest.mark.pr_params("True")   # onspill is the mixing mode
 @pytest.mark.parametrize("onspill", [False, True])
 def test_physical_outputs_match_staged_digis(wide, helpers, onspill):
@@ -110,7 +119,7 @@ def test_physical_outputs_match_staged_digis(wide, helpers, onspill):
                                   event_timing={"pbtime": times["mc_pbtime"], "event_length": times["event_length"]})
     assert len(got["sid"]) > 0
     for name in expected:
-        np.testing.assert_allclose(got[name], expected[name], rtol=0, atol=1e-6, err_msg=name)
+        np.testing.assert_allclose(got[name], expected[name], rtol=0, atol=_atol(name), err_msg=name)
 
 
 def test_cluster_compaction_and_electron_expansion_exact(cond, helpers):
@@ -120,6 +129,7 @@ def test_cluster_compaction_and_electron_expansion_exact(cond, helpers):
                          helpers._step(cond, 522), helpers._step(cond, 523, eion=1e-6)])
     st["shape"][1] = 3
     st["us"] = dg.unique_straw(st["sid"])
+    st["_ids"] = dc.step_ids(st["ev"])          # set by apply: the steps' random-stream identities
     selected = np.array([True, True, True, False])
     model = prepare(cond, Capacities(64, 1024, 4, 512, 4), 1)
     key = jax.random.fold_in(jax.random.key(5), 0)
@@ -197,7 +207,7 @@ def test_larger_capacity_and_batch_preserve_output(cond, helpers):
     b, be = evaluate(prepare(cond, Capacities(64, 1024, 8, 512, 8, 4), 3), collection(st, 8), times)
     assert not any(ae.values()) and not any(be.values())
     for name in a:
-        np.testing.assert_allclose(a[name], b[name], atol=1e-6, rtol=0)
+        np.testing.assert_allclose(a[name], b[name], atol=_atol(name), rtol=0)
 
 
 @pytest.mark.slow   # ghost packing runs inside the onspill parity test per PR
@@ -232,26 +242,36 @@ def test_ghost_packing_exact_at_boundaries(cond):
         np.testing.assert_array_equal(packed[3][0, end, :n], source[selected] // 2)
 
 
-def test_charge_block_keys_cross_4096_boundary(cond):
+def test_charge_keys_cross_4096_boundary(cond):
+    """drift keys every cluster by its step identity and ordinal (digi_jax.cluster_keys), across block boundaries."""
     import jax.numpy as jnp
-    from trkfastsim.digi import digi_jax as dj
+    from trkfastsim.digi import digi_jax as dj, digi_clusters_jax as dc
     n = 4100
     model = prepare(cond, Capacities(4, n, 1, 4, 1, 1), 1)
     us = np.full(n, 520, np.int64)
     position = np.tile(cond.straw_mid[520], (n, 1)) + [100., 1., 0.]
     cluster = {"step": np.arange(n), "pos": position, "ne": np.ones(n, np.int64), "mask": np.ones(n, bool)}
-    st = {"us": us, "time": np.full(n, 500.)}
+    ids = dc.step_ids(np.zeros(n, np.int64))
+    st = {"us": us, "time": np.full(n, 513.7), "_ids": ids}   # not a whole COMMON_PERIOD: the float32 time frame is exercised
     key = jax.random.key(5)
     got = jax.device_get(jax.jit(model.drift)(jax.device_put(st), jax.device_put(cluster), key, jax.device_put(model.assets)))
     assert not got[-1]
+    from trkfastsim import devfloat as df
+    pos, time, cref = position, st["time"], np.zeros(n)
+    if df.SINGLE:   # float32: positions relative to the straw middle, times to whole COMMON_PERIODs, as digi_jax
+        pos = position - np.asarray(cond.straw_mid)[us]
+        cref = df.COMMON_PERIOD * np.floor(time / df.COMMON_PERIOD)
+        time = time - cref
     for first in (0, 4096):
         take = min(4096, n - first)
         pad = 4096 - take
-        result = dj._charge_kernel(cond)(jax.random.fold_in(jax.random.fold_in(key, 1), first),
-            jnp.asarray(np.pad(us[first:first + take], (0, pad))),
-            jnp.asarray(np.pad(position[first:first + take], ((0, pad), (0, 0)))),
-            jnp.ones(4096, jnp.int64), jnp.asarray(np.pad(st["time"][first:first + take], (0, pad))))
-        for actual, expected in zip(got[:3], jax.device_get(result)):
+        keys = dj.cluster_keys(key, np.pad(ids[first:first + take], (0, pad)), np.zeros(4096, np.int64))
+        args = (np.pad(us[first:first + take], (0, pad)), np.pad(pos[first:first + take], ((0, pad), (0, 0))),
+                np.ones(4096, np.int64), np.pad(time[first:first + take], (0, pad)))
+        result = list(jax.device_get(dj._charge_kernel(cond)(keys, *map(jnp.asarray, df.dev(args)))))
+        if df.SINGLE:
+            result[0] = (cref[first:first + take, None] + result[0][:take].astype(np.float64)).astype(np.float32)
+        for actual, expected in zip(got[:3], result):
             # Fused CUDA arithmetic can shift a rounded floating output by one ULP.
             np.testing.assert_array_max_ulp(actual[first:first + take], expected[:take], maxulp=1)
 
@@ -285,8 +305,10 @@ def test_tiered_cluster_capacity_exact(cond, helpers):
     """Long steps through the gathered tier give the same clusters, order and electrons as one wide capacity."""
     import jax.numpy as jnp
     from trkfastsim.digi import digitize as dg
+    from trkfastsim.digi import digi_clusters_jax as dc
     st = _tier_steps(cond, helpers)
     st["us"] = dg.unique_straw(st["sid"])
+    st["_ids"] = dc.step_ids(st["ev"])
     selected = np.ones(len(st["sid"]), bool)
     wide = prepare(cond, Capacities(64, 2048, 8, 512, 4), 3)
     tiered = prepare(cond, Capacities(2, 2048, 8, 512, 4, long_steps=6, clusters_per_long_step=64), 3)
@@ -361,6 +383,45 @@ def test_tiered_straw_electronics_exact(cond, helpers, onspill):
         Capacities(64, 2048, 8, 512, 8, 2, end_tiers=[(4, 512)])
     with pytest.raises(ValueError, match="pairs"):
         Capacities(64, 2048, 8, 4, 8, 2, end_tiers=[(4,)])
+
+
+def test_an_event_s_digis_do_not_depend_on_the_other_events(wide, helpers):
+    """The device chain keys every draw by the event and the step's rank among the event's own steps: an extra step in
+    event 1, or event 0's steps in another row order, leave the other events' digis bit for bit (their step rows
+    moved to the new rows)."""
+    c, model = wide(False)
+    straws = [520, 521, 520, 521, 522, 523, 522, 523, 520, 522, 520, 522]     # 6 (event, straw) pairs: capacity 8
+    ev = np.repeat([0, 1, 2], 4)
+    rows = [helpers._step(c, us, b=0.4 * (i % 5) - 0.8, zpos=40. * i - 200., t=500. + 60. * i, eion=1e-3)
+            for i, us in enumerate(straws)]
+    st = helpers._steps(rows, ev)
+    times = timing([100000.] * 3)
+    base, errors = evaluate(model, collection(st, 16), times)
+    assert not any(errors.values()), errors
+
+    def moved(order, extra=None):
+        cols = {k: v if extra is None else np.concatenate([v, extra[k]]) for k, v in st.items()}
+        out, errors = evaluate(model, collection({k: v[order] for k, v in cols.items()}, 16), times)
+        assert not any(errors.values()), errors
+        pos = np.empty(len(order), np.int64)
+        pos[order] = np.arange(len(order))
+        return out, pos
+
+    extra = {k: v[4:5].copy() for k, v in st.items()}
+    extra["t"] = extra["t"] + 7.
+    cases = [(np.r_[3, 2, 1, 0, 4:12], (1, 2)),                       # event 0 reversed
+             (np.r_[0:6, 12, 6:12], (0, 2))]                          # an extra step inside event 1
+    for order, kept in cases:
+        out, pos = moved(order, extra if len(order) > 12 else None)
+        for e in kept:
+            a = {k: np.asarray(v)[np.asarray(base["ev"]) == e] for k, v in base.items()}
+            b = {k: np.asarray(v)[np.asarray(out["ev"]) == e] for k, v in out.items()}
+            assert len(a["sid"]) > 0, e
+            if "step" in a:
+                a["step"] = np.where(a["step"] >= 0, pos[np.clip(a["step"], 0, None)], a["step"])
+            assert set(a) == set(b)
+            for name in a:
+                np.testing.assert_array_equal(a[name], b[name], err_msg=f"event {e} {name}")
 
 
 def test_long_step_and_end_tiers_digis_equal_wide(wide, helpers):
@@ -516,9 +577,11 @@ def test_flat_saturation_pool_options():
         Capacities(64, 1024, 8, 512, 8, 2, flat_saturation_pool="tier")
     pooled = {"entries": 4, "saturation_rows": "auto", "saturation_pool": True, "saturation_tiles": "bounded"}
     assert Capacities(64, 1024, 8, 512, 8, 2, digit_entries_per_straw=2).flat_kernel(2) == pooled
-    # 'auto' pools in float32 only (this process is float64; the float32 file checks the other side)
+    # 'auto' pools in float32 only (test_mixing_device_tracker_float32.py checks the float32 side in its own process)
+    from trkfastsim import devfloat as df
     assert Capacities(64, 1024, 8, 512, 8, 2, digit_entries_per_straw=2,
-                      flat_saturation_pool="auto").flat_kernel(2) == {"entries": 4, "saturation_rows": "auto"}
+                      flat_saturation_pool="auto").flat_kernel(2) == (
+        pooled if df.SINGLE else {"entries": 4, "saturation_rows": "auto"})
     assert Capacities(64, 1024, 8, 512, 8, 2).flat_kernel(2) == {}
 
 
@@ -627,12 +690,12 @@ def test_packed_sort_keys_order_like_lexsort(cond):
                                   jnp.lexsort((jnp.asarray(t), jnp.asarray(sid), jnp.asarray(ev))))
 
 
-def test_auto_saturation_rows_float64_only():
-    """flat_saturation_rows 'auto': batch rows per saturation chunk in float64, the loop's 2 x batch otherwise."""
+def test_auto_saturation_rows_by_mode():
+    """flat_saturation_rows 'auto': batch rows per saturation chunk in float64, the loop's 2 x batch in float32."""
     from trkfastsim import devfloat as df
     from trkfastsim.digi import digi_jax as dj
-    assert not df.SINGLE
-    assert dj._saturation_rows(8192) == 2 * 8192 and dj._saturation_rows(8192, "auto") == 8192
+    assert dj._saturation_rows(8192) == 2 * 8192
+    assert dj._saturation_rows(8192, "auto") == (2 * 8192 if df.SINGLE else 8192)
     with pytest.raises(ValueError, match="saturation_rows"):
         dj._saturation_rows(8192, "half")
 
@@ -661,7 +724,8 @@ def test_batched_charge_blocks_equal_sequential(cond, group):
     position = np.tile(cond.straw_mid[520], (n, 1)) + [100., 1., 0.]
     position[:, 0] += np.linspace(-50., 50., n)
     cluster = {"step": np.arange(n), "pos": position, "ne": 1 + np.arange(n) % 3, "mask": np.arange(n) < n - 5}
-    st = {"us": us, "time": np.linspace(400., 900., n)}
+    from trkfastsim.digi import digi_clusters_jax as dc
+    st = {"us": us, "time": np.linspace(400., 900., n), "_ids": dc.step_ids(np.zeros(n, np.int64))}
     key = jax.random.key(7)
     def run(capacities):
         model = prepare(cond, capacities, 1)

@@ -169,27 +169,49 @@ def load_pool(root_path, log_path, stream, name=None):
 def draw(pools, n, rng, law=StockLaw(), approx=Approximations(), cursor=None):
     """n microbunches -> (steps dict with run/subrun/event keys, intensity [n], donors per stream [n, 4]).
     pools: {stream: [Pool, ...]}; a stream's files form one pool, drawn with replacement (approx.pool_mode
-    "randomReplace") or sequentially from a random start as the stock mixer does ("sequential")."""
+    "randomReplace") or sequentially from a random start as the stock mixer does ("sequential"). The draws
+    (``draw_donors``) and the overlay (``overlay``) are separate steps: a device route can overlay the same donors
+    from pools held on the device (crvfastsim.deadtime.devicemix)."""
+    inten, mult, donors, cursor = draw_donors(pools, n, rng, law, approx, cursor)
+    return overlay(pools, n, mult, donors), inten, mult, cursor
+
+
+def draw_donors(pools, n, rng, law=StockLaw(), approx=Approximations(), cursor=None):
+    """The random part of ``draw``, in its order: intensity [n], multiplicities [n, 4] and per stream the donor
+    events drawn (indices into the stream's files laid end to end, in draw order: the owners are
+    repeat(arange(n), mult[:, js])), and the updated cursor."""
     rates = law.rates()
     inten = law.intensity(rng, n)
     mult = rng.poisson(inten[:, None] * np.array([rates[s] for s in STREAMS])[None, :])
-    cols, evs = [], []
     cursor = dict(cursor or {})
+    donors = []
     for js, s in enumerate(STREAMS):
         plist = pools.get(s, [])
         if not plist:
             raise ValueError(f"no pool for stream {s}")
-        sizes = np.array([p.nevents for p in plist], np.int64)
-        base = np.r_[0, np.cumsum(sizes)]
+        nev = int(sum(p.nevents for p in plist))
         total = int(mult[:, js].sum())
         if approx.pool_mode == "randomReplace":
-            donor = rng.integers(base[-1], size=total)
+            donor = rng.integers(nev, size=total)
         elif approx.pool_mode == "sequential":
-            c = cursor.get(s, int(rng.integers(base[-1])))
-            donor = (c + np.arange(total)) % base[-1]
-            cursor[s] = int((c + total) % base[-1])
+            c = cursor.get(s, int(rng.integers(nev)))
+            donor = (c + np.arange(total)) % nev
+            cursor[s] = int((c + total) % nev)
         else:
             raise ValueError("pool_mode: randomReplace or sequential")
+        donors.append(donor)
+    return inten, mult, donors, cursor
+
+
+def overlay(pools, n, mult, donors):
+    """The donors' steps of ``draw_donors`` overlaid on their microbunches: steps sorted by event (stable), within an
+    event by stream, then pool file, then draw order, each donor's steps in pool order."""
+    cols, evs = [], []
+    for js, s in enumerate(STREAMS):
+        plist = pools[s]
+        sizes = np.array([p.nevents for p in plist], np.int64)
+        base = np.r_[0, np.cumsum(sizes)]
+        donor = donors[js]
         owner = np.repeat(np.arange(n), mult[:, js])
         f = np.searchsorted(base, donor, side="right") - 1
         local = donor - base[f]
@@ -213,7 +235,7 @@ def draw(pools, n, rng, law=StockLaw(), approx=Approximations(), cursor=None):
     o = np.argsort(ev, kind="stable")
     steps = {k: v[o] for k, v in steps.items()}
     steps.update(run=np.ones(len(o), np.int64), subrun=np.zeros(len(o), np.int64), event=ev[o].astype(np.int64))
-    return steps, inten, mult, cursor
+    return steps
 
 
 def event_timing(n, rng, law=StockLaw(), phase0=None):
@@ -314,6 +336,16 @@ def _concat(outs):
     return C, {k: (np.concatenate(v) if v else np.zeros(0)) for k, v in P.items()}
 
 
+def pulse_summary(acc, P):
+    """Accumulate a pulse table's count and the sums of its PE and times (and their squares) into acc: the reco pulse
+    PE mean, pulses per microbunch and time mean of a route, for comparing routes on the same microbunches."""
+    pe, t = np.asarray(P["pe"], float), np.asarray(P["time"], float)
+    for k, v in (("pulses", len(pe)), ("pulse_pe_sum", pe.sum()), ("pulse_pe_sq", (pe * pe).sum()),
+                 ("pulse_time_sum", t.sum()), ("pulse_time_sq", (t * t).sum())):
+        acc[k] = acc.get(k, 0) + (int(v) if k == "pulses" else float(v))
+    return acc
+
+
 def coinc_table(outs, geom):
     C, P = _concat(outs)
     ncl = len(C["cl_event"])
@@ -396,6 +428,17 @@ SWAP_COVERAGE_MIN = 0.98   # every swapped module's volume inside stock scintill
                            # dropped as in a segment gap, a property of the design, not a missing transport
 
 
+def _design_response(text):
+    """designmc.DesignResponse from --design-response JSON (per-sector calibrations as tuples of pairs)."""
+    from . import designmc as DM
+    fields = json.loads(text)
+    for k in ("sector_pe_scale", "sector_t_offset"):
+        if k in fields:
+            v = fields[k]
+            fields[k] = tuple((str(n), float(x)) for n, x in (v.items() if isinstance(v, dict) else v))
+    return DM.DesignResponse(**fields)
+
+
 def _design_setup(a, spec=None, ctx=None):
     """(design geometry, fom.Context, OpticsConfig, DesignResponse, extra) of a design spec ("nominal", a JSON path
     or string of module.Design fields, or {"swap": ...}: _swap_setup; default --design) on the run configuration's
@@ -422,7 +465,7 @@ def _design_setup(a, spec=None, ctx=None):
                            native_lookup_dir=a.native_lookup_dir)
     dg = M.build(design, ctx.counters, {n: s.yield_per_mev for n, s in ctx.sectors.items()})
     optics = O.OpticsConfig(photon_yield_scale=rc.photon_yield_scale, table_mode=a.table_mode)
-    return dg, ctx, optics, DM.DesignResponse(**json.loads(a.design_response)), {}
+    return dg, ctx, optics, _design_response(a.design_response), {}
 
 
 def _swap_setup(a, sp, ctx=None):
@@ -458,7 +501,7 @@ def _swap_setup(a, sp, ctx=None):
                  swap=dict(sp, mixed=mixed, n_swapped=len(mods),
                            replacements=[r.as_dict() for r in reps], searches=len(searches)),
                  volume_inside=DM.swap_volume_inside(sw, dg0))
-    return sw.dg, sctx, optics, DM.DesignResponse(**json.loads(a.design_response)), extra
+    return sw.dg, sctx, optics, _design_response(a.design_response), extra
 
 
 def _design_setups(a):

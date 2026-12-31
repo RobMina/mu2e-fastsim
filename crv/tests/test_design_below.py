@@ -920,3 +920,24 @@ def test_world_and_transport_are_reused(counters, tmp_path, monkeypatch):
         np.testing.assert_array_equal(getattr(one, f), getattr(two, f), err_msg=f)
         np.testing.assert_array_equal(getattr(one, f), getattr(fresh, f), err_msg=f)
     assert BL.device_transport(a, lo, hi, 500.0, reuse=False) is not BL.device_transport(a, lo, hi, 500.0)
+
+
+def test_device_batch_is_smaller_on_the_cpu_backend(monkeypatch):
+    """below.device_batch: DEVICE_BATCH_CPU on JAX's CPU backend, DEVICE_BATCH on an accelerator; device_transport uses
+    it when no batch_size is given."""
+    jax = pytest.importorskip("jax")
+    monkeypatch.setattr(jax, "default_backend", lambda: "cpu")
+    assert BL.device_batch() == BL.DEVICE_BATCH_CPU == 2048
+    seen = []
+
+    class FakeStep:
+        def __init__(self, *a, batch_size=None, **k):
+            seen.append(batch_size)
+    from mu2efastsim import transport_jax as HT
+    monkeypatch.setattr(HT, "StepTransport", FakeStep)
+    bw = type("W", (), {"tubes": False, "pieces": (), "material": ()})()
+    BL.device_transport(bw, np.zeros(3), np.ones(3), reuse=False)
+    BL.device_transport(bw, np.zeros(3), np.ones(3), batch_size=64, reuse=False)
+    assert seen == [2048, 64]
+    monkeypatch.setattr(jax, "default_backend", lambda: "gpu")
+    assert BL.device_batch() == BL.DEVICE_BATCH == 8192

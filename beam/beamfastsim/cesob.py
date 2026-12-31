@@ -621,7 +621,8 @@ def cmd_point(a):
     stops = os.path.join(a.out, "stops.npz")
     t0 = time.time()
     argv = ["point", "--g4", a.g4, "--out", a.out, "--n", str(a.muons), "--seed", str(a.seed), "--repeat", "0",
-            "--batch", str(a.batch), "--chunk", "400", "--stops-out", stops]
+            "--batch", str(a.batch), "--chunk", "400", "--stops-out", stops,
+            "--ds", "5", "--ds-long", "0"]   # as validated: ds_step=fine, ds_long_step=short
     if a.geom:
         argv += ["--geom", a.geom]
     if a.z_up is not None:

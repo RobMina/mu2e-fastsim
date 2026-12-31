@@ -159,7 +159,7 @@ def build_parser():
                             help="run configurations with below_world: read the below-plane material inside the CRV box "
                                  "grown by MM (default: the configuration's below_margin)")
             sp.add_argument("--run-config", default=None, help="named CRV run configuration (crvfastsim.runconfig: "
-                            "extracted_v04 default, run1a_v01, run1b_v01, run2_v10): counters, GDML, response, cuts, window")
+                            "extracted_v04 default, extracted_v06, run1a_v01, run1b_v01, run2_v10): counters, GDML, response, cuts, window")
             sp.add_argument("--window", default=None, help="digitisation window override: offspill, onspill")
             sp.add_argument("--jax", action="store_true", help="JAX twins for photons, SiPM charges, waveforms")
             sp.add_argument("--max-events", type=int, default=None, help="first N generated events per file")
@@ -178,6 +178,13 @@ def build_parser():
                             help="with --jax: photons stay on the device into the SiPM stage (same charges as the "
                                  "two-stage twins; response.resident). Default: on with --jax unless "
                                  "--fused-response; --no-resident-response keeps the two-stage path")
+            sp.add_argument("--photon-float", choices=["float32"], default=None,
+                            help="with --jax: photon kernels in float32 inside a float64 chain (approximation "
+                                 "photon_float; two-stage or resident response)")
+            sp.add_argument("--photon-stride", type=int, choices=[1, 4, 10], default=None, metavar="M",
+                            help="with --jax: photon kernel A takes M substeps as one at the group centre "
+                                 "(approximation photon_substeps; two-stage or resident response). Default: 4 when "
+                                 "the device float is float64, 1 otherwise")
             sp.add_argument("--fused-response", action="store_true",
                             help="with --jax: photons -> SiPM charges in one device pass (response.device, as reco-r3)")
             sp.add_argument("--emit", default=None, metavar="JSON", help="per-shard accumulators for runchain-merge")
@@ -186,6 +193,12 @@ def build_parser():
             sp.add_argument("--save-reco", default=None, metavar="NPZ",
                             help="one input (or a native generator): write its clusters, cluster members and pulses "
                                  "(validation input; a native run adds the bar -> sector maps and its live time)")
+            sp.add_argument("--align", default=None, metavar="PARAMS",
+                            help="run the chain in a moved geometry: CRV alignment parameters as JSON or .npz "
+                                 "(crvfastsim.align.bars.AlignParams fields; crvfastsim.align.sampled.load_params)")
+            sp.add_argument("--align-reco", default="nominal", choices=("nominal", "moved"),
+                            help="with --align: the bar centres the coincidence reco reads (default nominal: the "
+                                 "reconstruction does not know the move)")
             sp.add_argument("--save-gen", default=None, metavar="NPZ",
                             help="native generator: write the generated rows of all chunks and the source receipt "
                                  "(analyses.sourcecompare input)")

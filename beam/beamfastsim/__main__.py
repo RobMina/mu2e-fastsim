@@ -5,6 +5,7 @@
                              [--dtype float64|float32] [--driver resident|host]
   python3 -m beamfastsim point --g4 g4ref.npz --out DIR [--geom F] [--n N] [--repeat R] [--stops-out F]
                                [--dtype float64|float32] [--driver resident|host]   (fastsimkit beam_point)
+                               [--pool LANES] [--min-bucket M]      (resident driver lane pool / drain bucket floor)
   python3 -m beamfastsim compare --g4 g4ref.npz --fast fast.npz --out DIR
   python3 -m beamfastsim fieldcheck            (field map lookups vs the text map at sampled grid points)
   python3 -m beamfastsim gunfile --g4 g4ref.npz --out particles.txt [--charge keep|plus|minus]
@@ -75,8 +76,11 @@ def cmd_run(a):
     g = g4ref.load(a.g4)
     n = min(a.n or len(g["evt"]), len(g["evt"]))
     geom = _geom(a.geom, target_contract=True)
-    over = {"z_up": a.z_up} if getattr(a, "z_up", None) is not None else {}
-    prm = transport.Params(ds=a.ds, msc=not a.no_msc, decay=not a.no_decay, n_slices=a.slices, tcut=a.tcut,
+    over = {k: getattr(a, k) for k in ("z_up", "ds_long_turn") if getattr(a, k, None) is not None}
+    ds = a.ds if getattr(a, "ds", None) is not None else transport.b3_ds_step(geom=geom)   # approximation ds_step
+    # approximation ds_long_step
+    over["ds_long"] = a.ds_long if getattr(a, "ds_long", None) is not None else transport.b3_ds_long()
+    prm = transport.Params(ds=ds, msc=not a.no_msc, decay=not a.no_decay, n_slices=a.slices, tcut=a.tcut,
                            max_steps=getattr(a, "max_steps", 3000), **over)
     if getattr(a, "layer_fraction", None) is not None:
         prm = prm._replace(layer_fraction=a.layer_fraction)
@@ -92,7 +96,8 @@ def _run(a, g, n, geom, prm, dtype, driver):
     def go(key, st):
         if driver == "host":
             return transport.transport_all(fm, geom, prm, key, st, chunk=a.chunk)
-        return transport.transport_resident(fm, geom, prm, key, st, chunk=a.chunk)
+        return transport.transport_resident(fm, geom, prm, key, st, chunk=a.chunk,
+                                            min_bucket=getattr(a, "min_bucket", 256), pool=getattr(a, "pool", None))
     t0 = time.time()
     fm = fieldmap.to_device(fieldmap.load(f"{MAPS}/{MAP}.header"))
     t_load = time.time() - t0
@@ -106,10 +111,11 @@ def _run(a, g, n, geom, prm, dtype, driver):
     timings = []
     for b0 in range(0, n, a.batch):
         b1 = min(n, b0 + a.batch)
-        kb = jax.random.fold_in(key, b0)
-        st = transport.initial_state(jax.random.fold_in(kb, 1), x[b0:b1], p3[b0:b1], t0s[b0:b1], qs[b0:b1], prm)
+        # the draws are keyed by the muon's index in the whole input (not by its batch), so --batch is a layout setting
+        st = transport.initial_state(jax.random.fold_in(key, 1), x[b0:b1], p3[b0:b1], t0s[b0:b1], qs[b0:b1], prm,
+                                     pid=np.arange(b0, b1))
         t1 = time.time()
-        res, nst = go(jax.random.fold_in(kb, 2), st)
+        res, nst = go(jax.random.fold_in(key, 2), st)   # the pass's key, not the batch's (the stepper draws none)
         jax.block_until_ready(res.fate)
         timings.append((b1 - b0, time.time() - t1, int(nst)))
         for k in out:
@@ -118,11 +124,11 @@ def _run(a, g, n, geom, prm, dtype, driver):
     for r in range(a.repeat):   # warm passes over the same muons (compiled shapes reused); results not kept
         for b0 in range(0, n, a.batch):
             b1 = min(n, b0 + a.batch)
-            kb = jax.random.fold_in(jax.random.fold_in(key, 1000 + r), b0)
-            st = transport.initial_state(jax.random.fold_in(kb, 1), x[b0:b1], p3[b0:b1], t0s[b0:b1], qs[b0:b1],
-                                         prm)
+            kr = jax.random.fold_in(key, 1000 + r)
+            st = transport.initial_state(jax.random.fold_in(kr, 1), x[b0:b1], p3[b0:b1], t0s[b0:b1], qs[b0:b1],
+                                         prm, pid=np.arange(b0, b1))
             t1 = time.time()
-            res, nst = go(jax.random.fold_in(kb, 2), st)
+            res, nst = go(jax.random.fold_in(kr, 2), st)
             jax.block_until_ready(res.fate)
             timings.append((b1 - b0, time.time() - t1, int(nst)))
     nb = -(-n // a.batch)
@@ -130,7 +136,7 @@ def _run(a, g, n, geom, prm, dtype, driver):
     rate = sum(m for m, _, _ in warm) / sum(s for _, s, _ in warm)
     meta = dict(n=n, device=str(jax.devices()[0]), field_load_s=t_load, first_batch_s=timings[0][1],
                 first_pass_s=sum(s for _, s, _ in timings[:nb]), warm_passes=a.repeat, muons_per_s_warm=rate,
-                geom=a.geom or GEOM_FILE, lane_steps=[s for _, _, s in timings], params=prm._asdict(), map=MAP,
+                geom=a.geom or GEOM_FILE, lane_steps=[s for _, _, s in timings], params=prm._asdict(), ds_long_active=bool(prm.ds_long > prm.ds), map=MAP,
                 dtype=dtype, driver=driver, chunk=a.chunk, copies=copies)
     np.savez_compressed(a.out, **o, meta=json.dumps(meta))
     print(json.dumps(meta, indent=1))
@@ -147,7 +153,7 @@ def cmd_point(a):
     """run + stopping-target metrics for one geometry -> OUT/metrics.json (flat, for the fastsimkit beam_point task)."""
     os.makedirs(a.out, exist_ok=True)
     a.no_msc = a.no_decay = False
-    a.slices, a.tcut, a.ds = 4, 1.0, 5.0
+    a.slices, a.tcut = 4, 1.0
     fast = os.path.join(a.out, "fast.npz")
     out_dir = a.out
     a.out = fast
@@ -210,6 +216,11 @@ def cmd_fieldcheck(a):
 def _physics_args(s):
     s.add_argument("--z-up", dest="z_up", type=float, default=None,
                    help="upstream exit plane [mm] (default 4100); lower it for tables that start upstream, e.g. at VD 8")
+    s.add_argument("--ds-long", dest="ds_long", type=float, default=None,
+                   help="approximation ds_long_step: vacuum step [mm] far from foils, absorbers and exits (default: "
+                        "20 on a CPU device, 0 otherwise; 0: off, every step --ds)")
+    s.add_argument("--ds-long-turn", dest="ds_long_turn", type=float, default=None,
+                   help="ds_long_step cap in radians of the local gyration (default transport.Params, 0.25)")
 
 
 def _copies_arg(s):
@@ -226,6 +237,11 @@ def _device_args(s):
     s.add_argument("--layer-fraction", dest="layer_fraction", type=float, default=None,
                    help="gathered foil/IPA layer bucket as a fraction of the lanes (default transport.Params; 0: the "
                         "layer on every lane); a speed setting, the per-lane physics is the same")
+    s.add_argument("--pool", type=int, default=None,
+                   help="resident driver: lanes in flight, refilled from the next inputs as lanes finish (default: "
+                        "the whole batch at once); a speed setting, the per-lane physics is the same")
+    s.add_argument("--min-bucket", dest="min_bucket", type=int, default=256,
+                   help="resident driver: smallest power-of-two lane bucket of the drain (default 256)")
 
 
 def main(argv=None):
@@ -239,7 +255,9 @@ def main(argv=None):
     s = sp.add_parser("run")
     s.add_argument("--g4", required=True); s.add_argument("--out", required=True)
     s.add_argument("--n", type=int, default=0); s.add_argument("--seed", type=int, default=1)
-    s.add_argument("--ds", type=float, default=5.0); s.add_argument("--batch", type=int, default=20000)
+    s.add_argument("--ds", type=float, default=None,
+                   help="DS step [mm] (approximation ds_step; default: 10 on a CPU device, 5 otherwise)")
+    s.add_argument("--batch", type=int, default=20000)
     s.add_argument("--max-steps", type=int, default=3000, help="numerical path cap, not a design parameter")
     s.add_argument("--slices", type=int, default=4); s.add_argument("--tcut", type=float, default=1.0)
     s.add_argument("--no-msc", action="store_true"); s.add_argument("--no-decay", action="store_true")
@@ -256,6 +274,8 @@ def main(argv=None):
     s.add_argument("--g4", required=True); s.add_argument("--out", required=True); s.add_argument("--geom", default=None)
     s.add_argument("--n", type=int, default=0); s.add_argument("--seed", type=int, default=1)
     s.add_argument("--batch", type=int, default=131072); s.add_argument("--chunk", type=int, default=400)
+    s.add_argument("--ds", type=float, default=None,
+                   help="DS step [mm] (approximation ds_step; default: 10 on a CPU device, 5 otherwise)")
     s.add_argument("--repeat", type=int, default=0)
     _copies_arg(s)
     s.add_argument("--stops-out", dest="stops_out", default=None, help="also write the target stops (npz)")

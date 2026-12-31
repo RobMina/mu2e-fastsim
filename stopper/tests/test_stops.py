@@ -63,7 +63,8 @@ def test_spec_stack_stops_land_in_material_boxes():
 def test_range_out_finishes_for_grazing_slow_muons(tilt, yaw):
     """The step cap (the box diagonal over the step, + 50) holds for the longest paths: slow muons started at one end
     of the stack, skimming along its length through an air gap, so they graze the counter and plate faces and scatter
-    in them. step_transport raises at the cap; every track must range out or leave the box before it."""
+    in them. range_out counts a track still inside the box at the cap as unfinished; every track must range out or
+    leave the box before it."""
     s = T.toy(G.Pose(centre=(-3904.0, 0.0, 22400.0), tilt_deg=tilt, yaw_deg=yaw))
     sw = S.StopperWorld(s)
     rng = np.random.default_rng(6)
@@ -74,10 +75,34 @@ def test_range_out_finishes_for_grazing_slow_muons(tilt, yaw):
     dl = np.column_stack([np.ones(n), rng.normal(0, 0.02, n), rng.normal(0, 0.02, n)])
     dl /= np.linalg.norm(dl, axis=1)[:, None]
     p = np.exp(rng.uniform(np.log(40.0), np.log(400.0), n))           # ranges from millimetres to beyond the stack
-    idx, pos, box, dist, n_air = S.range_out(sw, s.to_global(xl), dl @ s.axes, p, rng, step_mm=S.STEP_MM)
+    counts = {}
+    idx, pos, box, dist, n_air = S.range_out(sw, s.to_global(xl), dl @ s.axes, p, rng, step_mm=S.STEP_MM,
+                                             counts=counts)
     lo, hi = s.global_bbox(1.0)
+    assert counts["unfinished"] == 0
     assert len(idx) + n_air > 0.1 * n                                  # the slow ones range out in the layers
     assert np.all(dist <= (np.ceil(np.linalg.norm(hi - lo) / S.STEP_MM) + 50) * S.STEP_MM)
+
+
+def test_range_out_drops_and_counts_unfinished_tracks(monkeypatch):
+    """With the step cap cut to 3 steps, fast muons along the stack's length are still inside the box when it runs
+    out: they are counted as unfinished and are not stops (no error); slow ones that range out within 3 steps still
+    stop. The segments of every track come back for box_crossings."""
+    s = T.toy(G.Pose(centre=(0.0, 0.0, 0.0)))
+    sw = S.StopperWorld(s)
+    real = S.htr.step_transport
+    monkeypatch.setattr(S.htr, "step_transport", lambda *a, **kw: real(*a, **dict(kw, max_iter=3)))
+    n = 40
+    w_plate = T.PLATE_W
+    o = s.to_global(np.tile([-0.5 * s.length + 1.0, 0.0, w_plate], (n, 1)))
+    d = np.tile(s.axes[0], (n, 1))
+    p = np.where(np.arange(n) < n // 2, 2000.0, _p_for_range(materials.get(G.AL6061), 2.0))
+    counts = {}
+    idx, pos, box, dist, n_air, segs, travelled, unf = S.range_out(sw, o, d, p, np.random.default_rng(3),
+                                                                    step_mm=2.0, return_segments=True, counts=counts)
+    assert counts["unfinished"] == n // 2 and unf.tolist() == [True] * (n // 2) + [False] * (n - n // 2)
+    assert set(idx) == set(range(n // 2, n)) and n_air == 0
+    assert len(travelled) == n and set(np.asarray(segs[0], int)) == set(range(n))
 
 
 def test_range_out_with_no_tracks():
@@ -131,6 +156,45 @@ def test_stop_points_keys_charge_and_stop_time(monkeypatch):
     tin = 300.0 - 1.0                                                 # plane -> the 1 mm-padded stack top
     np.testing.assert_allclose(stops.t.to_numpy() - stops.t0.to_numpy(),
                                above + (tin + seen["dist"]) / (beta * S.C_MM_NS), rtol=1e-9, atol=1e-6)
+    np.testing.assert_array_equal(stops.pre_pad_mm, 0.0)               # every generated line goes through the box
+
+
+def test_pre_pad_mm_is_each_stops_own_muons_for_its_own_stopper(monkeypatch):
+    """Two stoppers 5000 mm apart in z, one shared S1: each muon's generated line passes 0-450 mm beside one of them
+    in x and the stubbed world carries it onto that stopper. Each stop's pre_pad_mm is its own muon's distance from
+    its own stopper, not another row's or the other stopper's."""
+    sa, sb = T.toy(G.Pose(centre=(0.0, 0.0, 0.0))), T.toy(G.Pose(centre=(0.0, 0.0, 5000.0)))
+    n = 400
+    i = np.arange(n)
+    y_plane = 0.5 * sa.height + 300.0
+    p0 = _p_for_range(materials.get(G.AL6061), 60.0)
+    off = 150.0 * ((i // 2) % 4)                                   # all four offsets at each stopper
+    off[i % 10 == 9] = 3000.0                                       # and muons no stopper pre-selects, so the S1
+    zc = np.where(i % 2 == 0, 0.0, 5000.0) + T.PLATE_W              # subset is not all the muons
+    gen = pd.DataFrame({"run": 1400, "subrun": 1, "event": i // 2 + 1, "idx": i % 2, "pdg": 13,
+                        "x": sa.global_bbox(0.0)[1][0] + off, "y": y_plane + 5000.0, "z": zc,
+                        "px": 0.0, "py": -p0, "pz": 0.0, "t": 10.0 + i})
+    far = int((off > 1000).sum())
+
+    def to_plane(sub, geom, rng, world, **kw):
+        k = len(sub)
+        j = (sub.t.to_numpy() - 10.0).astype(int)
+        to_plane.last_history = {"t_world": np.full(k, np.nan)}
+        return (sub.copy(), np.c_[np.zeros(k), np.full(k, y_plane), zc[j]], np.tile([0.0, -1.0, 0.0], (k, 1)),
+                np.full(k, p0), np.full(k, 5000.0), np.ones(k, bool))
+
+    monkeypatch.setattr(S.trk_steps, "to_plane", to_plane)
+    monkeypatch.setattr(S.trk_steps, "plane_y", lambda geom: y_plane)
+    monkeypatch.setattr(S, "straw_box", lambda geom: (np.full(3, -1e9), np.full(3, 1e9)))
+    ps = S.to_plane_states(gen, [sa, sb], None, None, np.random.default_rng(4), pad=1000.0)
+    assert far and len(ps["mu"]) == n - far                         # the far muons are left out of S1
+    assert ps["preselected"] == [int(((i % 2 == k) & (off < 1000)).sum()) for k in (0, 1)]
+    for k, stack in enumerate((sa, sb)):
+        stops, _ = S.stops_in(ps, k, stack, np.random.default_rng(5 + k))
+        mu = (stops.t0.to_numpy() - 10.0).astype(int)               # the muon each stop came from
+        assert len(stops) > 0.35 * n and (mu % 2 == k).all() and len(set(off[mu])) == 4 and (off[mu] < 1000).all()
+        assert (stops.pre_pad_mm.to_numpy() >= off[mu]).all()
+        np.testing.assert_allclose(stops.pre_pad_mm, off[mu], atol=0.11)   # line_pad: within tol above
 
 
 def test_run_batch_numbers_events_from_first_event(monkeypatch):
@@ -179,7 +243,51 @@ def test_preselect_and_ray_box():
     assert t0[0] == pytest.approx(4.0) and t1[0] == pytest.approx(6.0)
 
 
+def test_line_pad_is_the_smallest_pad_preselect_keeps():
+    """Vertical lines: through the box (0), 500 mm beside it in x (500), upward (inf); an oblique line crossing the
+    box's top plane 300 mm beyond its edge in x (171.4); preselect at that pad keeps each and 1 mm less drops it."""
+    s = T.toy(G.Pose(centre=(-3904.0, 0.0, 22400.0)))
+    lo, hi = s.global_bbox(0.0)
+    c = 0.5 * (lo + hi)
+    u = np.array([0.6, -0.8, 0.0])                       # oblique, through (hi_x + 300, hi_y) moving +x and down
+    o4 = np.array([hi[0] + 300.0, hi[1], c[2]]) - 4000.0 * u
+    mu = pd.DataFrame({"x": [c[0], hi[0] + 500.0, c[0], o4[0]], "y": [5000.0, 5000.0, 5000.0, o4[1]],
+                       "z": [c[2], c[2], c[2], c[2]], "px": [0.0, 0.0, 0.0, 600.0],
+                       "py": [-1000.0, -1000.0, 1000.0, -800.0], "pz": [0.0, 0.0, 0.0, 0.0]})
+    pad = S.line_pad(mu, s)
+    assert pad[0] == 0.0 and pad[1] == pytest.approx(500.0, abs=0.1) and np.isinf(pad[2])
+    # the widened box's top (y = hi + pad) meets the line at x = hi + 300 - 0.75 pad: inside when pad >= 300 / 1.75
+    assert pad[3] == pytest.approx(300.0 / 1.75, abs=0.1)
+    for k in (0, 1, 3):
+        assert S.preselect(mu.iloc[[k]], s, pad=pad[k] + 0.2)[0]
+        if pad[k] > 1.0:
+            assert not S.preselect(mu.iloc[[k]], s, pad=pad[k] - 1.0)[0]
+
+
 GDML = os.path.join(os.environ.get("M2FS_DATA", ""), "crv_fastsim/geometry/mu2e_extracted_v04.gdml")
+
+
+@pytest.mark.skipif(not os.path.isfile(GDML), reason="needs the extracted v04 GDML ($M2FS_DATA)")
+def test_s0_s2_smoke_cosmicmu():
+    """The EcoMug single-muon source (--gen cosmicmu) through S0-S2: same contract as CRY, one muon per event, a positive
+    live time; it refuses a zero kinetic-energy cut."""
+    from trkfastsim import crossings, geometry as tg
+    from trkfastsim.sim import steps as trk_steps
+    geom = tg.from_gdml(GDML)
+    z_face = float(crossings.panel_boxes(geom)[0][:, 2].min())
+    stack = G.in_front_of(T.toy(), z_face, T.SPEC["gap_mm"], y=0.0, x=-3904.0)
+    world = trk_steps.load_world(GDML, geom)
+    with pytest.raises(ValueError):
+        S.cosmic_source(GDML, 5, 0.0, gen="cosmicmu")
+    with pytest.raises(ValueError):
+        S.cosmic_source(GDML, 5, gen="nope")
+    with S.cosmic_source(GDML, 5, 39.8, gen="cosmicmu") as src:
+        stops, counts = S.run_batch(src, stack, geom, world, np.random.default_rng(5), 20_000)
+    assert counts["muons"] == 20_000 and counts["live_seconds"] > 0
+    assert counts["preselected"] >= counts["alive"] >= counts["entered"] >= counts["stopped"]
+    if len(stops):
+        assert set(stops.material) <= {G.AL6061, G.SCINT}
+        assert set(stops.mukey) == {1}
 
 
 @pytest.mark.skipif(not os.path.isfile(GDML), reason="needs the extracted v04 GDML ($M2FS_DATA)")
@@ -208,3 +316,9 @@ def test_plane_margin_widens_to_hold_the_stopper_and_refuses_one_below_the_straw
     assert S.plane_margin(s, far, 0.0) == pytest.approx(max(S.trk_steps.FOOTPRINT_MARGIN, 5000.0 - lo[0] + 1.0))
     with pytest.raises(ValueError, match="below the straws"):
         S.plane_margin(s, (np.array([-1e4, lo[1] + 10.0, -1e4]), np.array([1e4, 1e4, 1e4])), 1000.0)
+
+
+def test_the_declared_pad_is_the_default():
+    """The stopper_preselect_pad approximation names the pad the code uses by default."""
+    from stopperfastsim.approximations import W11
+    assert S.PAD_MM == 3000.0 and f"(default {S.PAD_MM:.0f} mm, --pad)" in W11.fixed["stopper_preselect_pad"]

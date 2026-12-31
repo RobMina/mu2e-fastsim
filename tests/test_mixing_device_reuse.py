@@ -60,7 +60,7 @@ def _pools(c, helpers):
     C in MuBeam, D in Neutrals. Returns pack_source-like host data and each frame's global index."""
     frames = {"P": [helpers._step(c, 520, t=700.)],
               "A": [helpers._step(c, 1000, t=650.)], "B": [helpers._step(c, 1000, t=900.)],
-              "C": [helpers._step(c, 92, t=500.)], "D": [helpers._step(c, 523, t=800., eion=.04, ion=1)]}
+              "C": [helpers._step(c, 92, t=500., eion=.01)], "D": [helpers._step(c, 523, t=800., eion=.04, ion=1)]}
     pools = [["P"], ["A", "B"], [], ["C"], ["D"]]
     order = [name for pool in pools for name in pool]
     rows = [step for name in order for step in frames[name]]

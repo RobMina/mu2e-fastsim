@@ -50,3 +50,23 @@ def test_summarise_per_day():
     assert s["stops_per_day"] == pytest.approx(6.0)
     assert s["per_day_by_material"] == {"a": 4.0, "b": 2.0} and s["per_day_by_charge"] == {"-1": 2.0, "1": 4.0}
     assert s["mu_plus_fraction"] == pytest.approx(2 / 3) and s["decay_electrons_per_stop"] == pytest.approx(2 / 3)
+
+
+@pytest.mark.parametrize("argv", [["stops", "--spec", "s.json", "--events", "1", "--out", "o.json"],
+                                  ["multi", "--plan", "p.json", "--events", "1", "--outdir", "o"]])
+def test_pad_defaults_to_the_stops_module_pad(monkeypatch, argv):
+    """Without --pad both commands run at stops.PAD_MM (the pad the approximation declares); --pad overrides it."""
+    from stopperfastsim import stops as S
+    seen = []
+
+    class Stop(Exception):
+        pass
+
+    def gdml(a):
+        seen.append(a.pad)
+        raise Stop
+    monkeypatch.setattr(M, "_gdml", gdml)
+    for extra, want in (([], S.PAD_MM), (["--pad", "0"], 0.0)):
+        with pytest.raises(Stop):
+            M.main(argv + extra)
+        assert seen[-1] == want

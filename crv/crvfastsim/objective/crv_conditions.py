@@ -13,10 +13,14 @@ The channel id of every table is Offline's ``4 x CRSScintillatorBarIndex + SiPM 
 fast chain use (``crvfastsim.chain.Conditions``, ``ex_observations``, ``crv_observations``). The output is the fast
 chain's conditions CSV (``channel,pedestal,pulsearea,pulseheight,timeoffset,status,roc,feb,febch``) plus a last
 ``missing`` column, one row per channel of the geometry (the fast chain reads the first nine columns). Channels a
-table does not list keep a fill value and are flagged in ``missing`` (bit 0 CRVSiPM, bit 1 CRVTime): the per-SiPM
+table does not list keep a fill value and are flagged in ``missing`` (bit 0 CRVSiPM, bit 1 CRVTime; bit 2 not in the
+CRVOrdinal map, which does not disable a channel): the per-SiPM
 rows disable them; a channel absent from CRVBadChan has status 0, as in the stock BadChan semantics. ``roc``,
 ``feb``, ``febch`` come from a template conditions CSV of the same geometry when given (the online channel map is not
-part of these tables), else -1.
+part of these tables), else -1. With the CRVOrdinal map (``--ordinal``: Offline
+``CRVConditions/data/<crs name>.txt``, columns Channel ROC FEB FEBchannel; ``extracted_v04.txt`` for the extracted
+v04-v06 geometries, user decision 2026-12-21) they come from the map, the one reco applies; a channel the map does not
+list keeps -1 and is flagged in ``missing`` bit 2.
 
 The tables are CRV-group calibration constants (collaboration-internal): keep the outputs private.
 """
@@ -71,6 +75,30 @@ def parse_tables(text):
     return out
 
 
+def parse_ordinal(text):
+    """Offline's CRVOrdinal channel map (``CRVOrdinalMaker``'s text file: a header line ``Channel ROC FEB FEBchannel``,
+    then whitespace-separated integer rows): int array [n, 4] (channel, roc, feb, febch)."""
+    rows = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if not rows and not parts[0].lstrip("-").isdigit():
+            if [p.lower() for p in parts[:4]] != ["channel", "roc", "feb", "febchannel"]:
+                raise ValueError(f"unexpected CRVOrdinal header: {raw!r}")
+            continue
+        if len(parts) != 4:
+            raise ValueError(f"CRVOrdinal row needs 4 columns: {raw!r}")
+        rows.append([int(v) for v in parts])
+    arr = np.array(rows, np.int64).reshape(-1, 4)
+    if len(np.unique(arr[:, 0])) != len(arr):
+        raise ValueError("CRVOrdinal map: duplicate channel ids")
+    if len({(r, f, c) for _, r, f, c in arr}) != len(arr):
+        raise ValueError("CRVOrdinal map: duplicate (roc, feb, febch)")
+    return arr
+
+
 def _channels(arr, name, nchan):
     ch = arr[:, 0]
     if np.any(ch != np.floor(ch)) or np.any(ch < 0):
@@ -83,8 +111,9 @@ def _channels(arr, name, nchan):
     return ch
 
 
-def build(tables, nchan, template=None, fill=np.nan):
-    """Dense per-channel arrays (``COLUMNS``) for ``nchan`` channels from parsed ``tables``."""
+def build(tables, nchan, template=None, fill=np.nan, ordinal=None):
+    """Dense per-channel arrays (``COLUMNS``) for ``nchan`` channels from parsed ``tables``; ``ordinal`` (the
+    :func:`parse_ordinal` array) gives roc/feb/febch; ``template`` (not with ``ordinal``) copies them from a CSV."""
     out = {k: np.full(nchan, fill) for k in ("pedestal", "pulsearea", "pulseheight", "timeoffset")}
     out["channel"] = np.arange(nchan)
     out["status"] = np.zeros(nchan, np.int64)
@@ -104,7 +133,18 @@ def build(tables, nchan, template=None, fill=np.nan):
         out["status"][ch] = st.astype(np.int64)
     listed = lambda t: np.isin(np.arange(nchan), t[:, 0].astype(np.int64)) if t is not None else np.zeros(nchan, bool)
     out["missing"] |= np.where(listed(sipm), 0, 1) | np.where(listed(time), 0, 2)
-    if template is not None:
+    if ordinal is not None and template is not None:
+        raise ValueError("give the CRVOrdinal map or a template CSV for roc/feb/febch, not both")
+    if ordinal is not None:
+        ordinal = np.asarray(ordinal, np.int64)
+        if np.any(ordinal[:, 0] < 0) or np.any(ordinal[:, 0] >= nchan):
+            raise ValueError("CRVOrdinal map: channel id outside the geometry")
+        for j, k in enumerate(("roc", "feb", "febch"), start=1):
+            v = np.full(nchan, -1, np.int64)
+            v[ordinal[:, 0]] = ordinal[:, j]
+            out[k] = v
+        out["missing"] |= np.where(np.isin(np.arange(nchan), ordinal[:, 0]), 0, 4)
+    elif template is not None:
         t = load_csv(template)
         for k in ("roc", "feb", "febch"):
             v = np.full(nchan, -1, np.int64)
@@ -158,6 +198,8 @@ def main(argv=None):
     parser.add_argument("tables", nargs="+", help="dbTool print-content / pass1 text files (TABLE blocks)")
     parser.add_argument("--nchan", type=int, required=True, help="channels of the geometry (4 x bars)")
     parser.add_argument("--template", default=None, help="conditions CSV giving roc/feb/febch of the same geometry")
+    parser.add_argument("--ordinal", default=None,
+                        help="Offline CRVOrdinal map (CRVConditions/data/extracted_v04.txt) for roc/feb/febch")
     parser.add_argument("--out", required=True, help="output conditions CSV (CRV-group constants: keep private)")
     parser.add_argument("--label", default="", help="header comment, e.g. the conditions ids")
     args = parser.parse_args(argv)
@@ -167,11 +209,14 @@ def main(argv=None):
             if name in tables:
                 raise ValueError(f"table {name} given twice")
             tables[name] = arr
-    cond = build(tables, args.nchan, args.template)
+    ordinal = parse_ordinal(open(args.ordinal).read()) if args.ordinal else None
+    cond = build(tables, args.nchan, args.template, ordinal=ordinal)
     write_csv(args.out, cond, args.label)
     miss = cond["missing"]
     print(f"wrote {args.out}: {args.nchan} channels; tables {sorted(tables)}; no CRVSiPM {int((miss & 1).sum())}, "
-          f"no CRVTime {int(((miss & 2) > 0).sum())}, status != 0 {int((cond['status'] != 0).sum())}")
+          f"no CRVTime {int(((miss & 2) > 0).sum())}, "
+          + (f"not in the channel map {int(((miss & 4) > 0).sum())}, " if ordinal is not None else "")
+          + f"status != 0 {int((cond['status'] != 0).sum())}")
 
 
 if __name__ == "__main__":

@@ -162,10 +162,10 @@ def anchor_offsets(off, mu, geom=None):
     if geom is not None:
         js = (x.upanel.to_numpy() * NSTRAWS + x.straw.to_numpy()).astype(np.int64)
         m, ax, half = geom.mid[js], geom.dir[js], geom.halflen[js]
-        p = to_mu2e(_xyz(x, "0", "a"))
-        d = muon_dir(x[["apx", "apy", "apz"]].to_numpy(float), p, to_mu2e(_xyz(x, "1", "a")))
+        p = to_mu2e(_xyz(x, "0", "a"), geom.origin)
+        d = muon_dir(x[["apx", "apy", "apz"]].to_numpy(float), p, to_mu2e(_xyz(x, "1", "a"), geom.origin))
         s, e1, e2 = straw_frame(ax, d)
-        _local_cols(out, to_mu2e(_xyz(x, "0")), to_mu2e(_xyz(x, "1")), m, ax, s, e1, e2, line_u(m, ax, half, p, d), p)
+        _local_cols(out, to_mu2e(_xyz(x, "0"), geom.origin), to_mu2e(_xyz(x, "1"), geom.origin), m, ax, s, e1, e2, line_u(m, ax, half, p, d), p)
     return out
 
 
@@ -189,12 +189,12 @@ def build(paths, geom=None):
         mr = mu.reset_index(drop=True).iloc[st.xing.to_numpy()]          # the muon step of each secondary's crossing
         js = (mr.upanel.to_numpy() * NSTRAWS + mr.straw.to_numpy()).astype(np.int64)
         m, ax = geom.mid[js], geom.dir[js]
-        q0, q1 = to_mu2e(_xyz(mr, "0")), to_mu2e(_xyz(mr, "1"))
+        q0, q1 = to_mu2e(_xyz(mr, "0"), geom.origin), to_mu2e(_xyz(mr, "1"), geom.origin)
         s_, e1, e2 = straw_frame(ax, muon_dir(mr[["px", "py", "pz"]].to_numpy(float), q0, q1))
-        _local_cols(ins_steps, to_mu2e(_xyz(st, "0")), to_mu2e(_xyz(st, "1")), m, ax, s_, e1, e2, chord_u(m, ax, q0, q1), q0)
+        _local_cols(ins_steps, to_mu2e(_xyz(st, "0"), geom.origin), to_mu2e(_xyz(st, "1"), geom.origin), m, ax, s_, e1, e2, chord_u(m, ax, q0, q1), q0)
         ins_steps["dt"] = st.t.to_numpy() - mr.t.to_numpy()
         for end in "01":
-            _, cn, h = to_chord(to_mu2e(_xyz(st, end)), m, ax, s_, e1, e2, 0.0, ins_steps.mub.to_numpy(), geom.radius)
+            _, cn, h = to_chord(to_mu2e(_xyz(st, end), geom.origin), m, ax, s_, e1, e2, 0.0, ins_steps.mub.to_numpy(), geom.radius)
             ins_steps[f"cn{end}"], ins_steps[f"h{end}"] = cn, h
     cnt = ins_steps.groupby("xing").agg(nsec=("eion", "size"), eion_sec=("eion", "sum"))
     ins = ins.merge(cnt.reset_index(), on="xing", how="left")

@@ -156,7 +156,8 @@
    },
    "sizing": "measured: the maxima of 30 batches of 256 (three seeds, warm passes) times about 1.3-1.6 (compute straws rounded up to a multiple of electronics_batch): copy_rows 162,980, touched_straws 12,174, crv_copy 7,590 digis and 7,912 pulses, compute straws 10,712, end tiers 5,551 / 2,459 / 82 / 1 / 0 straws, flat_clusters 170,334, drift_clusters 469,803, minion_steps 9,368, long_steps 9, digit entries 0.665 per straw; no touched FEB, so crv_compute stays a first estimate for a few touched FEBs per batch; library_rows about 1.5 times 256 events x 32 signal library digis (measured at batch 1024: mean 31.3 and at most 32.5 digis per event)",
    "signal": "library",
-   "library_rows": 12288
+   "library_rows": 12288,
+   "truth_join": "touched"
   },
   "output": {
    "tracker_rows": 229376

@@ -5,7 +5,8 @@ fit chosen for the device:
 - circle: weighted algebraic fit, then geometric Gauss-Newton steps, with hit selection as RobustHelixFinder's final
   XY pass: at most one hit per plane face, the one with the smallest radial pull, pull <= MaxRPull,
   |dr| <= MaxRadiusDiff, radial error from the wire and transverse resolutions;
-- phi-z: a scan of signed lambda (|lambda| from fitFZMinLambda to fitFZMaxLambda in fitFZStepLambda) maximising the
+- phi-z: a scan of signed lambda (|lambda| from fitFZMinLambda up to fitFZMaxLambda in fitFZStepLambda, or in LSTEP
+  times it: approximation helix_lstep) maximising the
   phase coherence of phi - z/lambda, 2-pi unwrapping, a weighted line fit, then RobustHelixFinder's final ZPhi pass:
   per face the hit with the smallest chisq (wire and transverse residuals to the helix at the hit z, including the
   Central{Radial,Perp}Resolution terms), chisq <= MaxChisquared.
@@ -23,6 +24,7 @@ import jax.numpy as jnp
 import numpy as np
 
 F32, F64 = jnp.float32, jnp.float64
+LSTEP = 1                     # helix_lstep (approx.py): the phi-z scan steps lambda by LSTEP x fitFZStepLambda
 NFACES = 72                   # StrawId::_ntotalfaces
 TRACKER_RIN, TRACKER_ROUT = 377.0, 810.0   # inner tracker envelope (tracker_v7 / detailed support model)
 MM2MEV = 0.3                  # HelixFilter's mm -> MeV/c (1 T)
@@ -420,12 +422,36 @@ def _solve3(m, r):
     return jnp.stack([x0, x1, x2])
 
 
+def _mtm_reduce(dtype):
+    """True when the circle fits build their normal equations with _mtm (reductions) instead of the matmuls: a CPU
+    backend at trace time and a float32 traced dtype (the float32 chain, and the float64 chain under x64=paths,
+    which traces the stages with x64 off). Measured on one CPU core, same job, 0 differing decisions: float32 +3 %
+    exact / +4 % with the opt-in stack. With x64=all (float64 arithmetic) the one measurement was -1.4 %, so float64
+    keeps the matmuls; other backends keep them too (not measured there). Where this is False the code is main's."""
+    return jax.default_backend() == "cpu" and jnp.dtype(dtype) == jnp.float32
+
+
+def _mtm(L, R, r):
+    """The 3 x 3 product M[i, j] = sum_h L[i][h] R[j][h] and v[i] = sum_h L[i][h] r[h] (L, R: three [H] columns each;
+    L^T R and L^T r of the [H, 3] matrices) as nine plus three reductions: the same terms as the matmuls, summed and
+    contracted in another order, fused into one pass over the hits; cheaper than the vmapped [3, H] x [H, 3]
+    dot_generals on a CPU core in float32."""
+    M = jnp.stack([jnp.stack([jnp.sum(a * b) for b in R]) for a in L])
+    return M, jnp.stack([jnp.sum(a * r) for a in L])
+
+
 def _circle_lsq(x, y, w):
     """Weighted algebraic circle fit x^2+y^2 = 2a x + 2b y + c."""
-    A = jnp.stack([2 * x, 2 * y, jnp.ones_like(x)], -1) * jnp.sqrt(w)[:, None]
-    b = (x * x + y * y) * jnp.sqrt(w)
-    ata = A.T @ A + 1e-9 * jnp.eye(3)
-    sol = _solve3(ata, A.T @ b)
+    if _mtm_reduce(x.dtype):
+        sw = jnp.sqrt(w)
+        A = [2 * x * sw, 2 * y * sw, jnp.ones_like(x) * sw]            # the columns of A (rows scaled by sqrt(w))
+        ata, atb = _mtm(A, A, (x * x + y * y) * sw)                    # A^T A, A^T b
+        sol = _solve3(ata + 1e-9 * jnp.eye(3), atb)
+    else:
+        A = jnp.stack([2 * x, 2 * y, jnp.ones_like(x)], -1) * jnp.sqrt(w)[:, None]
+        b = (x * x + y * y) * jnp.sqrt(w)
+        ata = A.T @ A + 1e-9 * jnp.eye(3)
+        sol = _solve3(ata, A.T @ b)
     a, bb, c = sol
     return a, bb, jnp.sqrt(jnp.maximum(c + a * a + bb * bb, 1.0))
 
@@ -472,10 +498,15 @@ def _circle(hit, m0, s):
         dx, dy = x - cx, y - cy
         rr = jnp.sqrt(dx * dx + dy * dy)
         r = rr - R
-        J = jnp.stack([-dx / rr, -dy / rr, -jnp.ones_like(rr)], -1)
         wt = jnp.where(sel, 1.0 / rres ** 2, 0.0)
-        JtW = J.T * wt
-        step = _solve3(JtW @ J + 1e-6 * jnp.eye(3), -(JtW @ r))
+        if _mtm_reduce(x.dtype):
+            J = [-dx / rr, -dy / rr, -jnp.ones_like(rr)]               # the columns of the Jacobian
+            jtwj, jtwr = _mtm([j * wt for j in J], J, r)               # (J^T W) J, (J^T W) r
+            step = _solve3(jtwj + 1e-6 * jnp.eye(3), -jtwr)
+        else:
+            J = jnp.stack([-dx / rr, -dy / rr, -jnp.ones_like(rr)], -1)
+            JtW = J.T * wt
+            step = _solve3(JtW @ J + 1e-6 * jnp.eye(3), -(JtW @ r))
         good = jnp.sum(sel) >= 3
         new = (cx + step[0], cy + step[1], R + step[2])
         return tuple(jnp.where(good, n, o) for n, o in zip(new, (cx, cy, R))), None
@@ -485,6 +516,24 @@ def _circle(hit, m0, s):
     nxy = jnp.sum(selxy)
     chi2xy = _div(jnp.sum(jnp.where(selxy, pull ** 2, 0.0)), jnp.maximum(nxy, 1e-10))
     return cx, cy, R, selxy, nxy, chi2xy
+
+
+def _coherence(wz, ph0):
+    """The lambda scan's phase coherence |sum_h wz exp(i ph0)| over the last axis, with the cos and sin sums it is made
+    of, in real arithmetic. exp(i x) is cos x + i sin x and the complex form's extra products by a real weight are
+    exact zeros, so the sums are the real and imaginary parts of the complex sum and the magnitude is the same complex
+    abs; equal up to the order of the sums and the cos/sin lowering (an ulp on some backends). No complex products: on
+    a CPU the [cluster, lambda, hit] complex product was the helix stage's largest fusion."""
+    csum = jnp.sum(wz * jnp.cos(ph0), axis=-1)
+    ssum = jnp.sum(wz * jnp.sin(ph0), axis=-1)
+    return jnp.abs(jax.lax.complex(csum, ssum)), csum, ssum
+
+
+def _lstep():
+    """LSTEP, checked: 1 (stock), 2 or 4 (approximation helix_lstep)."""
+    if LSTEP not in (1, 2, 4):
+        raise ValueError(f"helix.LSTEP must be 1, 2 or 4 (approximation helix_lstep), not {LSTEP!r}")
+    return LSTEP
 
 
 def _phiz(hit, s, lam_sign, fz, circle, width=None, fzf=None):
@@ -500,17 +549,18 @@ def _phiz(hit, s, lam_sign, fz, circle, width=None, fzf=None):
 
     # phi-z: signed-lambda scan of phase coherence, then unwrapped weighted line fit
     phi = jnp.arctan2(y - cy, x - cx)
-    lams = lam_sign * jnp.arange(s["lmin"], s["lmax"] + 0.5 * s["lstep"], s["lstep"])
+    step = s["lstep"] * _lstep()                 # LSTEP > 1 (helix_lstep): a coarser scan, refined by the line fit
+    lams = lam_sign * jnp.arange(s["lmin"], s["lmax"] + 0.5 * step, step)
     if width is None or width >= x.shape[0]:
         wz, phs, zs = jnp.where(selxy, nsh, 0.0), phi, z
     else:
         slot = jnp.nonzero(selxy, size=width, fill_value=0)[0]
         wz, phs, zs = jnp.where(jnp.arange(width) < nxy, nsh[slot], 0.0), phi[slot], z[slot]
     ph0 = phs[None, :] - _div(zs[None, :], lams[:, None])
-    coh = jnp.abs(jnp.sum(wz[None, :] * jnp.exp(1j * ph0), axis=1))
+    coh, csum, ssum = _coherence(wz[None, :], ph0)
     k = jnp.argmax(coh)
     lam = lams[k]
-    fz0 = jnp.angle(jnp.sum(wz * jnp.exp(1j * ph0[k])))
+    fz0 = jnp.arctan2(ssum[k], csum[k])           # the angle of row k's phase sum
     tx, ty = _div(-(y - cy), jnp.maximum(R, 1.0)), _div(x - cx, jnp.maximum(R, 1.0))  # tangent (unit)
     pdot = ux * tx + uy * ty
     sphi2 = _div(werr2 * pdot ** 2 + terr2 * (1 - pdot ** 2), jnp.maximum(R, 1.0) ** 2)

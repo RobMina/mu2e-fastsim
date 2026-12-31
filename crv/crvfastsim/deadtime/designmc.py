@@ -63,6 +63,10 @@ class DesignResponse:
     t_offset: float = 0.0         # ns: reconstructed pulse time minus mean photon arrival (calibrated likewise)
     window: tuple = (200.0, 1500.0)   # digitisation window in the bunch, as onspill (stock 200-1500 ns)
     period: float = 1695.0
+    # per-sector calibration on top of pe_scale / t_offset (an approximation; empty: none): ((sector name, value),
+    # ...), e.g. from sector_calibration() on a paired run against the full chain; sectors not listed keep 1 / 0
+    sector_pe_scale: tuple = ()
+    sector_t_offset: tuple = ()
 
 
 # ------------------------------------------------------------------------------------------------------- geometry
@@ -342,6 +346,41 @@ def deposit_pe(pieces, dg, ctx, optics, cfg=DesignResponse(), dtype=np.float64, 
     return (pe * scale[:, None]).astype(dtype), np.asarray(tm, np.float64)
 
 
+def _per_bar(dg, pairs, fill):
+    """A per-bar array of a ((sector name, value), ...) calibration (fill where a sector is not listed)."""
+    pairs = dict((str(k), float(v)) for k, v in pairs)
+    unknown = set(pairs) - set(dg.sector_names)
+    if unknown:
+        raise ValueError(f"sector calibration names {sorted(unknown)} not in the design's sectors")
+    per_sector = np.array([pairs.get(n, fill) for n in dg.sector_names])
+    return per_sector[np.asarray(dg.sector, np.int64)]
+
+
+def _sector_calibrate(pe, delay, pieces, dg, cfg):
+    """Per-sector PE scale and arrival-time offset (DesignResponse.sector_pe_scale / sector_t_offset) per piece."""
+    bar = np.asarray(pieces["bar"], np.int64)
+    if cfg.sector_pe_scale:
+        pe = (pe * _per_bar(dg, cfg.sector_pe_scale, 1.0)[bar][:, None]).astype(pe.dtype)
+    if cfg.sector_t_offset:
+        delay = delay + _per_bar(dg, cfg.sector_t_offset, 0.0)[bar][:, None]
+    return pe, delay
+
+
+def sector_calibration(full, design, current=(), gamma=2.0, clip=(0.5, 2.0)):
+    """One step of the per-sector PE-scale calibration against the full chain: full, design {sector: coincidences
+    per microbunch} of a paired run (fastmc --design nominal: the same mixed bunches), current the scales used.
+    A sector's coincidence rate grows about as its PE scale to the power gamma near the threshold, so the new scale
+    is current x (full / design)^(1 / gamma), each step's factor within clip; sectors without coincidences in
+    either keep theirs. Returns ((sector, scale), ...) for DesignResponse.sector_pe_scale; iterate to closure."""
+    cur = dict((str(k), float(v)) for k, v in current)
+    out = []
+    for name in sorted(set(full) | set(design) | set(cur)):
+        f, d, c = float(full.get(name, 0.0)), float(design.get(name, 0.0)), cur.get(name, 1.0)
+        step = (f / d) ** (1.0 / gamma) if f > 0 and d > 0 else 1.0
+        out.append((name, c * float(np.clip(step, *clip))))
+    return tuple(out)
+
+
 def make_pulses(pieces, pe, delay, timing, rng, cfg=DesignResponse()):
     """SiPM pulses: dict ev, idx, bar, sipm, time, pe, seq, sorted by event with collection order (bar, sipm, time)
     inside. timing: onspill.EventTiming of the bunches (row = event)."""
@@ -463,6 +502,8 @@ def respond(steps, timing, dg, ctx, optics, rng, cfg=DesignResponse(), chunk=10,
         tot += e
         t1 = _time.perf_counter()
         pe, delay = deposit_pe(pieces, dg, ctx, optics, cfg, dtype, pe_fn)
+        if cfg.sector_pe_scale or cfg.sector_t_offset:
+            pe, delay = _sector_calibrate(pe, delay, pieces, dg, cfg)
         t2 = _time.perf_counter()
         P = make_pulses(pieces, pe, delay, timing, rng, cfg)
         t3 = _time.perf_counter()
@@ -472,7 +513,7 @@ def respond(steps, timing, dg, ctx, optics, rng, cfg=DesignResponse(), chunk=10,
         t4 = _time.perf_counter()
         for k, v in (("rebin_s", t1 - t0), ("optics_s", t2 - t1), ("pulses_s", t3 - t2), ("finder_s", t4 - t3)):
             timers[k] = timers.get(k, 0.0) + v
-        timers["pulses"] = timers.get("pulses", 0) + len(P["ev"])
+        FM.pulse_summary(timers, P)
         timers["deposits"] = timers.get("deposits", 0) + len(pieces["bar"])
     table = _union([FM.coinc_table(o, sr.dg) for o, sr in zip(outs, searches)])
     return table, (kept / tot if tot > 0 else float("nan"))

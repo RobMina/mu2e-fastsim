@@ -154,6 +154,84 @@ def _stock_combine(h, s, e):
     return out
 
 
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_take_in_and_take_fields_equal_take_along_axis(precision):
+    """hits.take_in / take_fields (the in-bounds gathers of the panel combine and the simple time clusters): the same
+    values as jnp.take_along_axis per field for in-bounds indices, for float, integer and boolean fields of mixed
+    dtypes, index arrays [E, H] and [E, H, K], under jit; take_in lowers with no select / clamp around the gather."""
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+    from trigger.device import hits
+    x64 = jax.config.jax_enable_x64
+    jax.config.update("jax_enable_x64", precision == "float64")
+    try:
+        ft = jnp.float64 if precision == "float64" else jnp.float32
+        rng = np.random.default_rng(3)
+        E, H, K = 5, 37, 8
+        arrs = {"a": jnp.asarray(rng.normal(size=(E, H)), ft), "b": jnp.asarray(rng.normal(size=(E, H)), jnp.float32),
+                "n": jnp.asarray(rng.integers(-9, 9, (E, H)), jnp.int32), "v": jnp.asarray(rng.random((E, H)) < 0.5),
+                "s": jnp.asarray(rng.integers(0, 1 << 20, (E, H)))}
+        for shape in ((E, H), (E, H, K), (E, 3)):
+            idx = jnp.asarray(rng.integers(0, H, shape), jnp.int32)
+            got = jax.jit(hits.take_fields)(arrs, idx)
+            assert set(got) == set(arrs)
+            for k, v in arrs.items():
+                want = jnp.take_along_axis(v.reshape(E, H, *([1] * (len(shape) - 2))), idx, axis=1) \
+                    if len(shape) > 2 else jnp.take_along_axis(v, idx, axis=1)
+                assert got[k].shape == shape and got[k].dtype == v.dtype, (k, shape)
+                assert np.asarray(got[k]).tobytes() == np.asarray(want).tobytes(), (k, shape)
+            if len(shape) == 2:
+                for k, v in arrs.items():
+                    a, b = jax.jit(hits.take_in)(v, idx), jnp.take_along_axis(v, idx, axis=1)
+                    assert np.asarray(a).tobytes() == np.asarray(b).tobytes(), k
+        hlo = jax.jit(hits.take_in).lower(arrs["a"], idx[:, :3]).as_text()
+        assert "gather" in hlo and "select" not in hlo and "clamp" not in hlo
+        k3 = jnp.asarray(rng.integers(0, H, (E, H, K)), jnp.int32)          # the stacked [E, H x K, 1] path
+        hlo = jax.jit(hits.take_fields).lower({k: arrs[k] for k in ("a", "b")}, k3).as_text()
+        assert "gather" in hlo and "select" not in hlo and "clamp" not in hlo
+    finally:
+        jax.config.update("jax_enable_x64", x64)
+
+
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_nonzero1_equals_jnp_nonzero(precision, monkeypatch):
+    """indexing.nonzero1 (the per-event candidate-bin compaction of the time-cluster peaks), on its CPU path: the same
+    integers and dtype as jnp.nonzero(mask, size=, fill_value=)[0] for masks with no, few, exactly size and more than
+    size True entries, under jit and vmap, at a small size and at the call site's size (NCAND slots over the shipped
+    menu's bins); lowers with no scatter (nonzero's bincount) there; jnp.nonzero itself on another backend."""
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+    from trigger.device import timecluster
+    from trigger.device.indexing import nonzero1
+    x64 = jax.config.jax_enable_x64
+    jax.config.update("jax_enable_x64", precision == "float64")
+    monkeypatch.setattr(jax, "default_backend", lambda: "cpu")          # the CPU path on any host
+    try:
+        rng = np.random.default_rng(17)
+        f = np.float32                                                  # shipped menu: Tmin 0, Tmax 100000, Tbin 15
+        n_menu = int(np.rint(f(f(100000.0) / f(15.0)))) + 2            # _peaks: bins 0 .. nb, nb = n + 1
+        for n, sizes in ((418, (16, 32)), (n_menu, (timecluster.NCAND,))):
+            rows = [np.zeros(n, bool), np.ones(n, bool)]
+            for k in (1, 5, 16, 32, 40, 64, 80):
+                r = np.zeros(n, bool)
+                r[rng.choice(n, k, replace=False)] = True
+                rows.append(r)
+            rows += list(rng.random((8, n)) < 0.01)
+            m = jnp.asarray(np.stack(rows))
+            for size in sizes:
+                for fill in (0, n):
+                    got = jax.jit(jax.vmap(lambda r: nonzero1(r, size, fill)))(m)
+                    want = jax.jit(jax.vmap(lambda r: jnp.nonzero(r, size=size, fill_value=fill)[0]))(m)
+                    assert got.dtype == want.dtype and got.shape == want.shape == (m.shape[0], size)
+                    np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+        lower = lambda: jax.jit(jax.vmap(lambda r: nonzero1(r, timecluster.NCAND))).lower(m).as_text()  # noqa: E731
+        assert "scatter" not in lower()
+        monkeypatch.setattr(jax, "default_backend", lambda: "gpu")      # another backend: jnp.nonzero itself
+        assert "scatter" in lower()
+    finally:
+        jax.config.update("jax_enable_x64", x64)
+
+
 def test_panel_combine_matches_the_stock_arithmetic():
     """Random panels with multi-hit combos: the device ComboHits equal the stock C++ arithmetic bit for bit."""
     pytest.importorskip("jax")
@@ -435,6 +513,116 @@ def test_helix_fit_recovers_parameters():
     assert float(f["nsh"]) == n and float(f["chi2xy"]) < 1e-6
 
 
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_helix_lstep_coarser_scan_recovers_the_stock_fit(precision, monkeypatch):
+    """Approximation helix_lstep (helix.LSTEP): the phi-z scan in 2 or 4 x fitFZStepLambda has half or a quarter of the
+    rows. On clean helices of both helicities whose nearest stock row is off the x2 and x4 grids (so the coarse levels
+    start the line fit from another row), the line fit gives the stock level's helix: the line fit reads its start only
+    through the 2-pi unwrap integers, so with the same unwrap the same selected hits, lambda and chi2dZPhi to a few ulp
+    (the same sums), under jit, in either precision."""
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+    from trigger.device import approx, helix
+    monkeypatch.setattr(helix, "LSTEP", helix.LSTEP)
+    x64 = jax.config.jax_enable_x64
+    jax.config.update("jax_enable_x64", precision == "float64")
+    try:
+        ft = jnp.float64 if precision == "float64" else jnp.float32
+        ulp = 64 * float(np.finfo(np.float64 if precision == "float64" else np.float32).eps)
+        s = {"maxrpull": 5.0, "maxdr": 100.0, "maxchisq": 25.0, "cradres": 20.0, "cperpres": 12.0, "minnsh": 10,
+             "lmin": 30.0, "lmax": 1000.0, "lstep": 10.0, "minR": 100.0, "maxR": 600.0, "minCR": 100.0,
+             "maxCR": 700.0, "minabsl": 10.0, "maxabsl": 700.0, "helicities": (-1, 1)}
+        assert len(np.arange(30.0, 1000.0 + 5.0, 10.0)) == 98
+        # centres at 134, 125 and 150 mm (inside minCR..maxCR, so the stock fit passes its selection); |lambda| 183,
+        # 362, 497: nearest stock rows 180, 360, 500 (odd row index), which the x2 / x4 grids skip
+        for R, lam, cx, cy, fz0 in ((250.0, 183.0, 120.0, -60.0, 0.4), (300.0, -362.0, -110.0, 60.0, -1.2),
+                                    (220.0, 497.0, 90.0, 120.0, 2.5)):
+            assert round((abs(lam) - 30.0) / 10.0) % 2 == 1
+            z = np.linspace(-1400, 1400, 40)
+            ph = fz0 + z / lam
+            n = len(z)
+            hit = {"x": jnp.asarray(cx + R * np.cos(ph), ft), "y": jnp.asarray(cy + R * np.sin(ph), ft),
+                   "z": jnp.asarray(z, ft), "udx": jnp.ones(n, ft), "udy": jnp.zeros(n, ft),
+                   "uvar": jnp.full(n, 900.0, ft), "vvar": jnp.full(n, 2.0, ft), "uface": jnp.arange(n),
+                   "nsh": jnp.ones(n, int)}
+            got = {}
+            for level in ("stock", "x2", "x4"):
+                approx.apply(helix_lstep=level)       # read when _phiz is traced: a new jit per level
+                fit = jax.jit(lambda h: helix._phiz(h, s, float(np.sign(lam)), h["z"],
+                                                    helix._circle(h, jnp.ones(n, bool), s)))
+                got[level] = jax.device_get(fit(hit))
+                assert helix.LSTEP == approx.LSTEPS[level]
+            ref = got["stock"]
+            assert bool(ref["ok"]), {k: float(v) for k, v in ref.items() if np.ndim(v) == 0}
+            assert float(ref["lambda"]) == pytest.approx(lam, rel=1e-4)
+            for level in ("x2", "x4"):
+                f = got[level]
+                assert bool(f["ok"]) and float(f["nsh"]) == float(ref["nsh"]) == n, (level, lam)
+                assert float(f["lambda"]) == pytest.approx(float(ref["lambda"]), rel=ulp, abs=0), (level, lam)
+                assert abs(float(f["chi2zphi"]) - float(ref["chi2zphi"])) <= ulp * (1 + float(ref["chi2zphi"])), (
+                    level, lam)
+                assert np.asarray(f["lambda"]).dtype == np.dtype(ft)
+    finally:
+        jax.config.update("jax_enable_x64", x64)
+        approx.apply(helix_lstep="stock")
+
+
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_helix_lambda_coherence_matches_the_complex_form(precision):
+    """helix._coherence (the lambda scan in real arithmetic) against the complex form it replaces,
+    |sum wz exp(i ph0)| and the angle of the sum: the same best lambda row for every cluster and the same phase to
+    rounding, under jit and vmap, with zero-weight (unselected or padded) hits and an all-zero row."""
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+    from trigger.device import helix
+    x64 = jax.config.jax_enable_x64
+    jax.config.update("jax_enable_x64", precision == "float64")
+    try:
+        ft = jnp.float64 if precision == "float64" else jnp.float32
+        rng = np.random.default_rng(11)
+        B, L, H = 32, 98, 72
+        phs = rng.uniform(-np.pi, np.pi, (B, H))
+        zs = rng.uniform(-1600, 1600, (B, H))
+        lam = rng.uniform(150, 400, B)
+        tight = rng.random(B) < 0.5                    # half the clusters on a helix, the other half random phases
+        phs = np.where(tight[:, None], (0.3 + zs / lam[:, None] + rng.normal(0, 0.05, (B, H))) % (2 * np.pi) - np.pi,
+                       phs)
+        wz = np.where(rng.random((B, H)) < 0.3, 0.0, rng.integers(1, 3, (B, H)))
+        wz[0] = 0.0                                    # no selected hit
+        lams = np.arange(30.0, 1000.0, 10.0)[:L]
+        ph0 = (phs[:, None, :] - zs[:, None, :] / lams[None, :, None]).astype(ft)
+        wz = jnp.asarray(wz, ft)
+
+        def real(w, p):
+            coh, c, s = helix._coherence(w[None, :], p)
+            k = jnp.argmax(coh)
+            return k, jnp.arctan2(s[k], c[k]), coh
+
+        def cplx(w, p):
+            coh = jnp.abs(jnp.sum(w[None, :] * jnp.exp(1j * p), axis=1))
+            k = jnp.argmax(coh)
+            return k, jnp.angle(jnp.sum(w * jnp.exp(1j * p[k]))), coh
+
+        kr, fr, cr = (np.asarray(a) for a in jax.jit(jax.vmap(real))(wz, ph0))
+        kc, fc, cc = (np.asarray(a) for a in jax.jit(jax.vmap(cplx))(wz, ph0))
+        tol = 64 * np.finfo(ft).eps
+        bound = tol * (np.asarray(wz).sum(axis=1)[:, None] + 1)    # rounding of a sum of weighted unit terms
+        worst = np.max(np.abs(cr - cc) / bound)
+        assert worst <= 1.0, f"coherence differs by up to {worst:.3g} x the rounding bound"
+        # the best row: the same, or (two rounding orders at a near-tie) another row of the same coherence to rounding
+        b = np.arange(B)
+        assert np.all((kr == kc) | (np.abs(cr[b, kr] - cr[b, kc]) <= tol * (np.asarray(wz).sum(axis=1) + 1)))
+        assert np.mean(kr == kc) > 0.9
+        same = kr == kc
+        np.testing.assert_allclose(fr[same], fc[same], rtol=0, atol=tol)
+        assert kr[0] == 0 and fr[0] == 0.0               # an all-zero row: the first lambda, phase 0
+        k1, f1, _ = jax.jit(real)(wz[5], ph0[5])         # one cluster alone, as the per-cluster call sees it
+        assert int(k1) == int(kr[5]) and float(f1) == pytest.approx(float(fr[5]), abs=tol)
+        assert np.asarray(fr).dtype == np.dtype(ft)
+    finally:
+        jax.config.update("jax_enable_x64", x64)
+
+
 def test_helix_solve3_matches_a_pivoted_solve_and_keeps_the_fit_free_of_solver_calls():
     """helix._solve3 (the fit's 3 x 3 systems in plain ops) agrees with numpy's pivoted LU solve, also where the
     first column needs a row swap, and the circle fit traces to no LU or triangular-solve call (library calls a CUDA
@@ -475,6 +663,65 @@ def test_helix_solve3_matches_a_pivoted_solve_and_keeps_the_fit_free_of_solver_c
     # the walk sees a library solve (so a renamed or wrapped solver primitive fails here, not silently below)
     assert walk(jax.make_jaxpr(jnp.linalg.solve)(jnp.eye(3), jnp.ones(3)).jaxpr, set()) & solver
     assert not walk(jax.make_jaxpr(lambda h, m: helix._circle(h, m, s))(hit, jnp.ones(8, bool)).jaxpr, set()) & solver
+
+
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_helix_mtm_matches_the_matmuls_and_reduces_only_in_float32_on_a_cpu(precision, monkeypatch):
+    """helix._mtm (the circle fits' normal equations as reductions): L^T R and L^T r of the matmuls to the rounding
+    of a sum, with zero-weight rows, under jit and vmap. The circle fit (_circle: algebraic fit and Gauss-Newton
+    steps) uses it, and traces to no dot_general, only in float32 on a CPU; in float64, and with the backend reported
+    as another one, it keeps main's matmuls (its dot_general)."""
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+    from trigger.device import helix
+    x64 = jax.config.jax_enable_x64
+    jax.config.update("jax_enable_x64", precision == "float64")
+    try:
+        ft = jnp.float64 if precision == "float64" else jnp.float32
+        eps = float(np.finfo(np.float64 if precision == "float64" else np.float32).eps)
+        rng = np.random.default_rng(13)
+        B, H = 16, 72
+        dx, dy = rng.uniform(-600, 600, (B, H)), rng.uniform(-600, 600, (B, H))
+        rr = np.hypot(dx, dy)
+        wt = np.where(rng.random((B, H)) < 0.4, 0.0, rng.uniform(1e-4, 1e-2, (B, H)))
+        r = rng.normal(0, 2, (B, H))
+        J = [jnp.asarray(-dx / rr, ft), jnp.asarray(-dy / rr, ft), -jnp.ones((B, H), ft)]
+        wtj, rj = jnp.asarray(wt, ft), jnp.asarray(r, ft)
+
+        def ours(j0, j1, j2, w, rv):
+            return helix._mtm([j0 * w, j1 * w, j2 * w], [j0, j1, j2], rv)
+
+        def mm(j0, j1, j2, w, rv):
+            Jm = jnp.stack([j0, j1, j2], -1)
+            JtW = Jm.T * w
+            return JtW @ Jm, JtW @ rv
+
+        M, v = (np.asarray(a) for a in jax.jit(jax.vmap(ours))(*J, wtj, rj))
+        Mr, vr = (np.asarray(a) for a in jax.jit(jax.vmap(mm))(*J, wtj, rj))
+        assert M.dtype == np.dtype(ft) and M.shape == (B, 3, 3) and v.shape == (B, 3)
+        Jn = np.stack([np.asarray(a, np.float64) for a in J], -1)                    # [B, H, 3]
+        wn, rn = np.asarray(wtj, np.float64), np.asarray(rj, np.float64)
+        # rounding bound of a sum of H products: H eps sum |terms| (each side), against a float64 reference
+        bM = 4 * H * eps * np.einsum("bha,bh,bhc->bac", np.abs(Jn), wn, np.abs(Jn)) + 1e-300
+        bv = 4 * H * eps * np.einsum("bha,bh,bh->ba", np.abs(Jn), wn, np.abs(rn)) + 1e-300
+        ref_M = np.einsum("bha,bh,bhc->bac", Jn, wn, Jn)
+        ref_v = np.einsum("bha,bh,bh->ba", Jn, wn, rn)
+        assert np.all(np.abs(M - ref_M) <= bM) and np.all(np.abs(Mr - ref_M) <= bM)
+        assert np.all(np.abs(v - ref_v) <= bv) and np.all(np.abs(vr - ref_v) <= bv)
+        reduce = precision == "float32" and jax.default_backend() == "cpu"
+        assert helix._mtm_reduce(ft) == reduce
+        hit = {k: jnp.asarray(rng.uniform(-500, 500, 24), ft) for k in ("x", "y")}
+        hit.update({k: jnp.ones(24, ft) for k in ("udx", "uvar", "vvar")}, udy=jnp.zeros(24, ft),
+                   uface=jnp.arange(24), nsh=jnp.ones(24, int))
+        s = {"maxrpull": 5.0, "maxdr": 100.0}
+
+        def circle_hlo():
+            return jax.jit(lambda h, m: helix._circle(h, m, s)).lower(hit, jnp.ones(24, bool)).as_text()
+        assert ("dot_general" in circle_hlo()) == (not reduce)
+        monkeypatch.setattr(jax, "default_backend", lambda: "gpu")      # another backend keeps the matmuls
+        assert not helix._mtm_reduce(ft) and "dot_general" in circle_hlo()
+    finally:
+        jax.config.update("jax_enable_x64", x64)
 
 
 F32_SCRIPT = r'''

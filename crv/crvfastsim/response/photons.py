@@ -35,6 +35,19 @@ from . import lookup
 assert tuple(lookup.TABLES) == _arr.TABLES
 
 PRECISION_MM = 0.1
+PHOTON_FLOATS = (None, "float32")   # ChainConfig.photon_float (photons_jax): None = the device float
+
+
+def photon_stride_value(photon_stride=1):
+    """ChainConfig.photon_stride as a positive int (ValueError otherwise); photons_jax.check_stride adds the library
+    check. Kept here (no JAX import) so runchain validates the option where JAX is not installed."""
+    try:
+        ok = not isinstance(photon_stride, bool) and int(photon_stride) == photon_stride and photon_stride >= 1
+    except (TypeError, ValueError):
+        ok = False
+    if not ok:
+        raise ValueError(f"photon_stride must be a positive integer, not {photon_stride!r}")
+    return int(photon_stride)
 
 
 @dataclass
@@ -192,13 +205,20 @@ def bar_ratios(values, geom):
 
 
 def step_inputs(steps, pdg, geom):
-    """Per step: local start and end (thickness, width, length) in the bar, beta, charge, and the known-pdg flag."""
+    """Per step: local start and end (thickness, width, length) in the bar, beta, charge, and the known-pdg flag.
+    Rotated bars (geometry ``axes``, a moved geometry with module rotations): the local coordinates are the
+    projections on the bar's rotated axes."""
     bar = steps.bar.to_numpy().astype(np.int64)
-    l2w = geom.local_to_world[bar]
-    r = np.arange(len(bar))
-    c = geom.center[bar]
-    s_loc = np.stack([(steps[f"{a}0"].to_numpy() - c[:, j]) for j, a in enumerate("xyz")], 1)[r[:, None], l2w]
-    e_loc = np.stack([(steps[f"{a}1"].to_numpy() - c[:, j]) for j, a in enumerate("xyz")], 1)[r[:, None], l2w]
+    if getattr(geom, "axes", None) is not None:
+        from .. import geometry as G
+        s_loc = G.to_local(geom, bar, np.stack([steps[f"{a}0"].to_numpy() for a in "xyz"], 1))
+        e_loc = G.to_local(geom, bar, np.stack([steps[f"{a}1"].to_numpy() for a in "xyz"], 1))
+    else:
+        l2w = geom.local_to_world[bar]
+        r = np.arange(len(bar))
+        c = geom.center[bar]
+        s_loc = np.stack([(steps[f"{a}0"].to_numpy() - c[:, j]) for j, a in enumerate("xyz")], 1)[r[:, None], l2w]
+        e_loc = np.stack([(steps[f"{a}1"].to_numpy() - c[:, j]) for j, a in enumerate("xyz")], 1)[r[:, None], l2w]
     mass, charge, known = particle_props(pdg)
     p0 = np.sqrt(steps.px0.to_numpy() ** 2 + steps.py0.to_numpy() ** 2 + steps.pz0.to_numpy() ** 2)
     return s_loc, e_loc, beta_of(p0, steps.p1.to_numpy(), mass), charge, known

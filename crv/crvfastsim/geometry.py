@@ -24,27 +24,49 @@ OFFLINE_TAG = "v13_39_00"     # the geometry text files
 TEMPLATE_TAG = "v13_52_00"
 OFFLINE_ROOTS = tuple(r for r in (os.environ.get("CRVFS_OFFLINE_ROOT"), f"{CVMFS_OFFLINE}/{OFFLINE_TAG}",
                                    f"{CVMFS_OFFLINE}/{TEMPLATE_TAG}") if r)
+# the first pinned release with geom_common_extracted_v06.txt (Offline 792c73b9e; the same file as SimJob MDC2025bb's
+# v13_43_00); its v04 include chain and CRV counters file are those of OFFLINE_TAG except geom_run1_a_stickman.txt
+EXTRACTED_V06_TAG = "v13_52_00"
 
 
-def find_counters(path):
+def find_counters(path, tag=None):
     """Resolve an Offline-relative counters file (e.g. 'Offline/Mu2eG4/geom/crv_counters_extracted_v04.txt').
 
     Absolute or existing paths are returned as is; otherwise MU2E_SEARCH_PATH, then an optional local Offline tree
     ($CRVFS_OFFLINE_ROOT) and the pinned CVMFS Offline releases (OFFLINE_TAG, then TEMPLATE_TAG for the templates
-    first released there) are searched.
+    first released there) are searched. tag: read the file at that Offline release only (its CVMFS musing, else the
+    public fetch at that tag), for files of one consistent release (read_offline_config).
     """
     if os.path.exists(path):
         return path
     rel = path[len("Offline/"):] if path.startswith("Offline/") else path
-    roots = [p for p in os.environ.get("MU2E_SEARCH_PATH", "").split(":") if p] + list(OFFLINE_ROOTS)
+    roots = ([p for p in os.environ.get("MU2E_SEARCH_PATH", "").split(":") if p] + list(OFFLINE_ROOTS) if tag is None
+             else [f"{CVMFS_OFFLINE}/{tag}"])
     for r in roots:
         for cand in (os.path.join(r, path), os.path.join(r, "Offline", rel)):
             if os.path.exists(cand):
                 return cand
-    got = _fetch_public(rel)
+    got = _fetch_public(rel, tag)
     if got:
         return got
-    raise FileNotFoundError(f"counters file {path} not found under MU2E_SEARCH_PATH or {OFFLINE_ROOTS}")
+    raise FileNotFoundError(f"counters file {path} not found under MU2E_SEARCH_PATH or {OFFLINE_ROOTS}"
+                            if tag is None else f"Offline file {path} not found at {tag}")
+
+
+_INCLUDE = re.compile(r'^\s*#include\s+"([^"]+)"[^\n]*$', re.M)
+
+
+def read_offline_config(path, tag=None):
+    """SimpleConfig parameters of an Offline geometry text file with its #includes expanded in place (later definitions
+    win, as in SimpleConfig). Every file is resolved with find_counters(..., tag), so tag pins one Offline release."""
+    def expand(p, seen):
+        f = find_counters(p, tag)
+        key = os.path.realpath(f)
+        if key in seen:
+            raise ValueError(f"#include cycle at {p}")
+        text = re.sub(r"//[^\n]*", "", open(f).read())
+        return _INCLUDE.sub(lambda m: expand(m.group(1), seen | {key}) + "\n", text)
+    return parse_simpleconfig(expand(path, frozenset()))
 
 
 def _public_tag(rel):
@@ -57,12 +79,25 @@ def _public_tag(rel):
     return None
 
 
-def _fetch_public(rel):
+_REPO = {}   # the CVMFS Stratum-1 client of this process (one catalog download for a whole #include chain), or None
+
+
+def _stratum1():
+    from mu2efastsim import cvmfsget
+    if cvmfsget.Repo not in _REPO:
+        try:
+            _REPO[cvmfsget.Repo] = cvmfsget.Repo("mu2e.opensciencegrid.org")
+        except Exception:   # noqa: BLE001  (unreachable: GitHub only, not retried per file)
+            _REPO[cvmfsget.Repo] = None
+    return _REPO[cvmfsget.Repo]
+
+
+def _fetch_public(rel, tag=None):
     """Sites without a CVMFS mount (UVA, Polaris jobs: the image holds only the extracted counters file): fetch a public
     Offline geometry text file (at OFFLINE_TAG) or single-PE template (at TEMPLATE_TAG) into $CRVFS_OFFLINE_CACHE
     (default ~/.cache/crvfastsim/offline), from the CVMFS Stratum-1 over HTTP (mu2efastsim.cvmfsget, the route the jobs
     already use for the tables), else from GitHub; None for other files or if both fetches fail."""
-    tag = _public_tag(rel)
+    tag = _public_tag(rel) if tag is None or _public_tag(rel) is None else tag
     if tag is None or os.environ.get("CRVFS_NO_FETCH"):
         return None
     root = os.environ.get("CRVFS_OFFLINE_CACHE", os.path.expanduser("~/.cache/crvfastsim/offline"))
@@ -70,12 +105,16 @@ def _fetch_public(rel):
     if os.path.exists(dest):
         return dest
     os.makedirs(os.path.dirname(dest), exist_ok=True)
-    try:
-        from mu2efastsim import cvmfsget
-        cvmfsget.Repo("mu2e.opensciencegrid.org").fetch(f"/Musings/Offline/{tag}/Offline/{rel}", dest)
-        return dest
-    except Exception:   # noqa: BLE001  (any failure: try GitHub)
-        pass
+    # a private name, then an atomic rename: a concurrent reader (another test worker) never sees a partial file
+    tmp = f"{dest}.{os.getpid()}"
+    repo = _stratum1()
+    if repo is not None:
+        try:
+            repo.fetch(f"/Musings/Offline/{tag}/Offline/{rel}", tmp)
+            os.replace(tmp, dest)
+            return dest
+        except Exception:   # noqa: BLE001  (any failure: try GitHub)
+            pass
     import urllib.request
     url = f"https://raw.githubusercontent.com/Mu2e/Offline/{tag}/{rel}"
     try:
@@ -83,7 +122,6 @@ def _fetch_public(rel):
             data = r.read()
     except OSError:
         return None
-    tmp = f"{dest}.{os.getpid()}"
     with open(tmp, "wb") as f:
         f.write(data)
     os.replace(tmp, dest)
@@ -104,14 +142,29 @@ def parse_simpleconfig(text: str) -> dict:
         typ, key, val = m.group(1), m.group(2), m.group(3).strip()
         if typ.startswith("vector"):
             items = [v.strip().strip('"') for v in val.strip("{}").split(",") if v.strip()]
-            out[key] = [float(v) for v in items] if "string" not in typ else items
+            out[key] = [_number(v) for v in items] if "string" not in typ else items
         elif typ == "string":
             out[key] = val.strip('"')
         elif typ == "bool":
             out[key] = val.lower() == "true"
         else:
-            out[key] = float(val)
+            out[key] = _number(val)
     return out
+
+
+_LEADING_NUMBER = re.compile(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?")
+
+
+def _number(text):
+    """A SimpleConfig number: like its stream read, the leading number of the token (Offline's DetectorSolenoid_v04.txt
+    has 'TrkPPhi0 = 204.96.;', read as 204.96)."""
+    try:
+        return float(text)
+    except ValueError:
+        m = _LEADING_NUMBER.match(text.strip())
+        if not m:
+            raise
+        return float(m.group(0))
 
 
 @dataclass
@@ -125,6 +178,10 @@ class CRVGeometry:
     halflen: np.ndarray     # [nbars, 3] half lengths along Mu2e x, y, z, mm
     local_to_world: np.ndarray  # [nbars, 3]: Mu2e axis of (thickness, width, length)
     orient: np.ndarray | None = None  # [nbars] prisms: +1 apex along layerDirection, -1 against it; None: no prisms
+    # [nbars, 3, 3] rotated bars (align.bars.moved_geometry with module rotations): row k the Mu2e-frame unit vector of
+    # local axis k (thickness, width, length); None: every bar on its file axes (local_to_world). halflen keeps the
+    # bars' own half lengths on those file axes either way (local half lengths: half_local)
+    axes: np.ndarray | None = None
 
     @property
     def nbars(self) -> int:
@@ -135,12 +192,77 @@ class CRVGeometry:
         return int(np.flatnonzero(m)[0])
 
 
+def half_local(geom) -> np.ndarray:
+    """[nbars, 3] half lengths along each bar's own (thickness, width, length) axes."""
+    return np.take_along_axis(np.asarray(geom.halflen), np.asarray(geom.local_to_world), 1)
+
+
+def bar_frames(geom) -> np.ndarray:
+    """[nbars, 3, 3] row k the Mu2e-frame unit vector of each bar's local axis k (thickness, width, length): the
+    rotated axes of a geometry with ``axes``, else the file axes (rows of the identity picked by local_to_world)."""
+    axes = getattr(geom, "axes", None)
+    return np.eye(3)[np.asarray(geom.local_to_world)] if axes is None else np.asarray(axes)
+
+
+def rotated_bars(geom) -> np.ndarray:
+    """[nbars] bool: bars whose axes differ from their file axes (all False without ``axes``)."""
+    axes = getattr(geom, "axes", None)
+    if axes is None:
+        return np.zeros(len(geom.center), bool)
+    return np.any(np.asarray(axes) != np.eye(3)[np.asarray(geom.local_to_world)], axis=(1, 2))
+
+
+def bounds(geom):
+    """(lo, hi) [nbars, 3]: the Mu2e-axis-aligned box of every bar, center -/+ halflen (bit for bit, the box of an
+    unrotated bar), and for rotated bars the box that encloses the rotated bar."""
+    c, h = np.asarray(geom.center), np.asarray(geom.halflen)
+    if getattr(geom, "axes", None) is None:
+        return c - h, c + h
+    rot = rotated_bars(geom)
+    ext = h.copy()
+    if rot.any():
+        ext[rot] = np.einsum("nk,nkj->nj", half_local(geom)[rot], np.abs(np.asarray(geom.axes)[rot]))
+    return c - ext, c + ext
+
+
+def to_local(geom, bar, points):
+    """[n, 3] points (Mu2e frame, mm) in the frame of bar ``bar`` [n]: (thickness, width, length) from its centre."""
+    bar = np.asarray(bar, np.int64)
+    d = np.asarray(points, float) - np.asarray(geom.center)[bar]
+    if getattr(geom, "axes", None) is None:
+        return np.take_along_axis(d, np.asarray(geom.local_to_world)[bar], 1)
+    return np.sum(np.asarray(geom.axes)[bar] * d[:, None, :], -1)
+
+
+def from_local(geom, bar, local):
+    """Inverse of :func:`to_local`: [n, 3] Mu2e-frame points of bar-frame coordinates ``local``."""
+    bar = np.asarray(bar, np.int64)
+    return np.asarray(geom.center)[bar] + np.sum(bar_frames(geom)[bar] * np.asarray(local, float)[:, :, None], 1)
+
+
+def module_offsets(c: dict, name: str, nmod: int) -> np.ndarray:
+    """[nmod, 3] per-module translations of sector ``name`` (mm, Mu2e frame): the optional ``crs.moduleOffsets<name>``
+    (x, y, z per module) of the Offline crv-module-alignment geometry, added to every counter of the module after the
+    module pitch and before the counter pitch (CosmicRayShieldMaker::makeSingleSector); zeros when absent."""
+    v = c.get(f"crs.moduleOffsets{name}")
+    if v is None:
+        return np.zeros((nmod, 3))
+    if len(v) != 3 * nmod:
+        raise ValueError(f"crs.moduleOffsets{name}: {len(v)} values for {nmod} modules (3 per module)")
+    return np.asarray(v, float).reshape(nmod, 3)
+
+
 def from_offline_config(path: str) -> CRVGeometry:
     """Bars of an Offline counters file. Prism sectors (crs.counterProfile[<sector>] "prism", the Offline CRV prism
     geometry): halflen is the bounding box, counters every width / 2, modules at counters x width / 2 + gap x L /
     thickness (L the slanted face) with crs.prismInterlock, else (counters + 1) x width / 2 + gap; orient +1 for even
-    module-local counters."""
-    c = parse_simpleconfig(open(path).read())
+    module-local counters. Per-module translations ``crs.moduleOffsets<sector>`` (:func:`module_offsets`) are applied
+    when present."""
+    return from_config(parse_simpleconfig(open(path).read()))
+
+
+def from_config(c: dict) -> CRVGeometry:
+    """Bars of parsed counters-file declarations (:func:`parse_simpleconfig`); see :func:`from_offline_config`."""
     interlock = bool(c.get("crs.prismInterlock", False))
     orient = []
     names = c["crs.sectorNames"]
@@ -158,6 +280,7 @@ def from_offline_config(path: str) -> CRVGeometry:
         length = c[f"crs.scintillatorBarLength{name}"]
         nmod, ncnt = int(c[f"crs.nModules{name}"]), int(c[f"crs.nCountersPerModule{name}"])
         first = np.array(c[f"crs.firstCounter{name}"])
+        mod_off = module_offsets(c, name, nmod)
         dl = dw = dt = 0
         for d in range(3):
             if gap_dir[d] == 0 and layer_dir[d] == 0:
@@ -190,9 +313,10 @@ def from_offline_config(path: str) -> CRVGeometry:
                 for ic in range(ncnt):
                     pos = first + layer_off[il]
                     if prism:
-                        pos = pos + im * v_pmod + ic * v_cnt
+                        pos = pos + im * v_pmod + mod_off[im] + ic * v_cnt
                     else:
                         pos = pos + im * ((ncnt // 2 - 1) * v_large + (ncnt // 2) * v_small) + im * v_mod
+                        pos = pos + mod_off[im]
                         pos = pos + (ic // 2) * v_large + ((ic + 1) // 2) * v_small
                     orient.append((1 if ic % 2 == 0 else -1) if prism else 0)
                     for k, v in (("sector", isec), ("module", im), ("layer", il), ("counter", ic),

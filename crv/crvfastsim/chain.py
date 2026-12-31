@@ -83,6 +83,11 @@ class ChainConfig:
                                         # device at full length (reco.chain_jax._device_refit) before any numpy refit
     resident_response: bool = False     # JAX: photons stay on the device into the SiPM stage (response.resident;
                                         # the same draws and charges as the two-stage twins, no thermal noise)
+    photon_float: str = None            # JAX photon kernels' float: None = the device float; "float32" runs them in
+                                        # float32 in a float64 chain (approximation photon_float; two-stage and
+                                        # resident paths; the fused response refuses it)
+    photon_stride: int = 1              # JAX photon kernel A: substeps taken as one (approximation photon_substeps;
+                                        # 1 = every 0.1 mm substep; two-stage and resident paths, not fused)
 
 
 # light-propagation keys (extracted v04): sectors, TAG = every muon tagger, and modules (photons.bar_keys)
@@ -149,12 +154,32 @@ def event_key(df):
     return (df.subrun.to_numpy().astype(np.int64) << 20) | df.event.to_numpy().astype(np.int64)
 
 
+def _check_photon_tables(tabs, cfg):
+    """The JAX photon tables carry the photon_float / photon_stride levels and cfg records them: refuse a mismatch
+    (for example stride-4 tables with a default cfg) instead of running the other level silently."""
+    from scintfibrefastsim.response import arrivals_jax
+    from .response.photons_jax import photon_dtype
+    want = np.dtype(photon_dtype(cfg.photon_float))
+    for name, t in (tabs.items() if isinstance(tabs, dict) else enumerate(tabs)):
+        if not isinstance(t, arrivals_jax.DeviceTable):
+            continue
+        if getattr(t, "stride", 1) != cfg.photon_stride or np.dtype(t.dtype) != want:
+            raise ValueError(f"photon table {name}: stride {getattr(t, 'stride', 1)}, {np.dtype(t.dtype).name}; the "
+                             f"chain config asks for photon_stride {cfg.photon_stride}, photon_float "
+                             f"{cfg.photon_float} ({want.name})")
+
+
 def charges(steps, parts, geom, cond, cfg, rng, key=None, tabs=None, pmap=None, timers=None, pdg=None, caps=None):
     """CrvSteps (+ particles for pdg, or pdg per step given) -> SiPM charges. Returns dict chan (label), time, charge,
     pe, photon (step row). caps (crvfastsim.capacity.Capacities, resident JAX path only): fixed device shapes."""
     from .response.contract import validate_sipm, validate_window, require_complete
     validate_sipm(cfg.sipm)
     validate_window(cfg.window, fused=cfg.jax and cfg.fused_response)
+    if (cfg.photon_float is not None or cfg.photon_stride != 1) and not (cfg.jax and not cfg.fused_response):
+        raise ValueError("photon_float / photon_stride need the JAX two-stage or resident response (not NumPy, not "
+                         "fused)")
+    if cfg.jax and not cfg.fused_response and tabs:
+        _check_photon_tables(tabs, cfg)
     timers = timers if timers is not None else {}
     status = readout.effective_status(cond)
     if pdg is None:
