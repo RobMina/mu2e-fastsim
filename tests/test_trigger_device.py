@@ -193,6 +193,45 @@ def test_take_in_and_take_fields_equal_take_along_axis(precision):
         jax.config.update("jax_enable_x64", x64)
 
 
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_nonzero1_equals_jnp_nonzero(precision, monkeypatch):
+    """indexing.nonzero1 (the per-event candidate-bin compaction of the time-cluster peaks), on its CPU path: the same
+    integers and dtype as jnp.nonzero(mask, size=, fill_value=)[0] for masks with no, few, exactly size and more than
+    size True entries, under jit and vmap, at a small size and at the call site's size (NCAND slots over the shipped
+    menu's bins); lowers with no scatter (nonzero's bincount) there; jnp.nonzero itself on another backend."""
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+    from trigger.device import timecluster
+    from trigger.device.indexing import nonzero1
+    x64 = jax.config.jax_enable_x64
+    jax.config.update("jax_enable_x64", precision == "float64")
+    monkeypatch.setattr(jax, "default_backend", lambda: "cpu")          # the CPU path on any host
+    try:
+        rng = np.random.default_rng(17)
+        f = np.float32                                                  # shipped menu: Tmin 0, Tmax 100000, Tbin 15
+        n_menu = int(np.rint(f(f(100000.0) / f(15.0)))) + 2            # _peaks: bins 0 .. nb, nb = n + 1
+        for n, sizes in ((418, (16, 32)), (n_menu, (timecluster.NCAND,))):
+            rows = [np.zeros(n, bool), np.ones(n, bool)]
+            for k in (1, 5, 16, 32, 40, 64, 80):
+                r = np.zeros(n, bool)
+                r[rng.choice(n, k, replace=False)] = True
+                rows.append(r)
+            rows += list(rng.random((8, n)) < 0.01)
+            m = jnp.asarray(np.stack(rows))
+            for size in sizes:
+                for fill in (0, n):
+                    got = jax.jit(jax.vmap(lambda r: nonzero1(r, size, fill)))(m)
+                    want = jax.jit(jax.vmap(lambda r: jnp.nonzero(r, size=size, fill_value=fill)[0]))(m)
+                    assert got.dtype == want.dtype and got.shape == want.shape == (m.shape[0], size)
+                    np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+        lower = lambda: jax.jit(jax.vmap(lambda r: nonzero1(r, timecluster.NCAND))).lower(m).as_text()  # noqa: E731
+        assert "scatter" not in lower()
+        monkeypatch.setattr(jax, "default_backend", lambda: "gpu")      # another backend: jnp.nonzero itself
+        assert "scatter" in lower()
+    finally:
+        jax.config.update("jax_enable_x64", x64)
+
+
 def test_panel_combine_matches_the_stock_arithmetic():
     """Random panels with multi-hit combos: the device ComboHits equal the stock C++ arithmetic bit for bit."""
     pytest.importorskip("jax")
