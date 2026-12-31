@@ -93,11 +93,12 @@ def plan(L: B.BarLayout, p, u, margin=10.0, capacity=48, chunk=4096) -> LinePlan
     return LinePlan(cand, valid, rel, u, float(margin))
 
 
-def covers(L: B.BarLayout, pl: LinePlan, b: B.Bars, dp=None, du=None) -> bool:
+def covers(L: B.BarLayout, pl: LinePlan, b: B.Bars, dp=None, du=None, pad=0.0) -> bool:
     """Whether the candidate set is complete in geometry ``b`` with the lines moved by ``dp``, ``du`` (optional, as in
     :func:`chords`): the largest bar displacement plus the largest line displacement where any bar lies (``|dp| +
-    |du|`` times the distance from the line point to the farthest corner of any bar) is at most the plan's margin.
-    Conservative: a sufficient condition."""
+    |du|`` times the distance from the line point to the farthest corner of any bar) is at most the plan's margin less
+    ``pad`` (a response whose chords run through bars grown by ``pad``, as the soft membership's). Conservative: a
+    sufficient condition."""
     move = float(np.max(np.asarray(B.max_displacement(L, b)), initial=0.0))
     if dp is not None or du is not None:
         g = L.geom
@@ -111,7 +112,7 @@ def covers(L: B.BarLayout, pl: LinePlan, b: B.Bars, dp=None, du=None) -> bool:
         if du is not None:
             line = line + np.linalg.norm(np.broadcast_to(np.asarray(du, np.float64), (len(pl.u), 3)), axis=-1) * reach
         move += float(np.max(line, initial=0.0))
-    return move <= pl.margin
+    return move + pad <= pl.margin
 
 
 def chords(pl: LinePlan, b: B.Bars, dp=None, du=None) -> Chords:
