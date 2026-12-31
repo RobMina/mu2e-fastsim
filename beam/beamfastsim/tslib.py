@@ -429,7 +429,9 @@ def manifest(tab, **provenance):
         dtype=dict(storage={"keys and outputs": str(tab["keys"].dtype), "edges and spreads": "float64",
                             "indices": "int64"}, compute=["float32", "float64"],
                    notes="keys and outputs cast to the compute dtype on the device; indices int64 (JAX x64); the "
-                         f"training chain ran in {tab['train_dtype']}"),
+                         f"training chain ran in {tab['train_dtype']}; the per-donor outputs have one row per donor "
+                         "and the cell table (keys, skey, order) two, each donor once in its fine cell and once in "
+                         "its coarse cell"),
         rng=dict(host="numpy.random.Generator: two uniforms and one exponential per row (sample_numpy)",
                  device="jax.random key: split into a pick key and a lifetime key, each giving one key per query "
                         "index (tsdevice.particle_keys) for its two uniforms and its lifetime; the chain passes its "
@@ -991,10 +993,12 @@ def main(argv=None):
                 window_cap=a.window_cap, p_weight=a.p_weight, p_tail=a.p_tail)
     provenance = dict(
         seeds={f"records{i}": dict(jitter=[m["seed"], 1], transport=m["seed"]) for i, m in enumerate(metas)},
-        source=dict(samples=[dict(dataset=ref, selection=f"{m['n']} jittered starts (frac {m['frac']})",
-                                  events=m["n"]) for m in metas for ref in m["references"]],
-                    description="TS-entrance starts drawn from the references with replacement and smeared "
-                                "(tslib.jitter_starts), transported by the fast TS (tsdevice.transport_ts)"))
+        source=dict(samples=[dict(dataset=" + ".join(m["references"]), events=m["n"],
+                                  selection=f"{m['n']} jittered starts (frac {m['frac']}) drawn with replacement from "
+                                            "the joined references") for m in metas],
+                    description="one sample per records file: TS-entrance starts drawn with replacement from the "
+                                "file's references joined and smeared (tslib.jitter_starts), transported by the fast "
+                                "TS (tsdevice.transport_ts); one donor per start"))
     Path(a.out).parent.mkdir(parents=True, exist_ok=True)
     save(a.out, tab, **provenance)
     print(json.dumps(dict(identity=m0["identity"], records=len(rec["fate"]), entering=int(np.sum(tab["enter"])),

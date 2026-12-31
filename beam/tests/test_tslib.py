@@ -811,6 +811,27 @@ def test_build_cli_takes_the_fine_bins_and_the_cap(tmp_path, capsys):
     assert np.asarray(lib["fine_inner"]).shape == (4, 4, 2) and int(lib["window"]) <= 8
 
 
+def test_build_cli_records_one_sample_per_records_file(tmp_path, capsys):
+    """The manifest's source lists one sample per records file (its references joined), so the sample events add up to
+    the donors, however many references a file drew from."""
+    from mu2efastsim.library import store as LS
+    rng = np.random.default_rng(17)
+    paths = []
+    for seed in (5, 6):
+        rec = _toy_records(*_starts(rng, 2000))
+        meta = dict(identity="toy-ts", dtype="float64", seed=seed, references=["a.npz", "b.npz"], n=2000, frac=0.1,
+                    settings={})
+        paths.append(str(tmp_path / f"rec{seed}.npz"))
+        TL.save_records(paths[-1], rec, meta)
+    TL.main(["build", "--records", *paths, "--out", str(tmp_path / "lib.npz")])
+    capsys.readouterr()
+    m = LS.load(tmp_path / "lib.npz").manifest
+    samples = m["source"]["samples"]
+    assert [x["dataset"] for x in samples] == ["a.npz + b.npz"] * 2
+    assert sum(x["events"] for x in samples) == m["arrays"]["dp"]["shape"][0] == 4000
+    assert m["arrays"]["keys"]["shape"][0] == 2 * 4000 and "once in its coarse cell" in m["dtype"]["notes"]
+
+
 def test_p_edges_span_the_training_bulk_not_its_outliers():
     """A few near-zero training momenta (as jittered starts can give) do not stretch the |p| bins: with the default
     P_TAIL the NP bins span the bulk (20-200 MeV/c) and every bin holds donors, the outliers in the first bin; with
