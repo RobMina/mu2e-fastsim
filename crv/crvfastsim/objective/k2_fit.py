@@ -162,6 +162,23 @@ def row_geometry(dtheta, module):
 
 R_MIN_MM = 0.5                        # smallest half-extent of a chord across its bar (the edge floor of k2_smear)
 F_MIN = 1e-4                          # clip fraction of a chord outside its bar: log PE 9.2 below the lit chord
+Q_UNLIT = float(np.log(1e-3))         # log PE of a chord with no light (the forward gives log 0: about -708 in
+                                      # float64, -87 in float32); not k2_smear.Q_FLOOR
+
+
+def floor_unlit(out):
+    """Treat forward jobs without light as unlit, as ``clip_fraction`` treats a chord outside its bar: log PE floored at
+    ``Q_UNLIT`` (an expected 0.001 PE, far below any threshold) with zero derivatives. Without it the row model's
+    excess-noise term exp(-m) overflows (real lines graze bar corners in the marginal's offset nodes; the closure
+    fixtures never did). The exact-length terms (``kq``, ``bq``, ``bt``, when present) are zeroed too, so a floored row
+    stays at the floor. ``out``: the dict of :meth:`Forward.jobs`, changed in place and returned."""
+    low = out["q"] < Q_UNLIT
+    if low.any():
+        out["q"][low] = Q_UNLIT
+        for k in ("Dq", "dqb", "kq", "bq", "bt"):
+            if k in out:
+                out[k][low] = 0
+    return out
 
 
 def clip_fraction(w, r, hw):
@@ -481,9 +498,9 @@ class Forward:
                 if log:
                     log(f"# forward {s}: chunk {i0 // chunk_steps + 1} ({nreal} jobs)")
         shapes = dict(Dq=(0, NGR + 2), Dt=(0, NGR + 2), aw=(0, NGR))
-        return {k: (np.concatenate(v) if v else np.zeros(shapes.get(k, (0,)),
-                                                          np.int64 if k in ("job", "channel") else float))
-                for k, v in out.items()}
+        return floor_unlit({k: (np.concatenate(v) if v else np.zeros(shapes.get(k, (0,)),
+                                                                     np.int64 if k in ("job", "channel") else float))
+                            for k, v in out.items()})
 
 
 def _dummy_chord(loc):
