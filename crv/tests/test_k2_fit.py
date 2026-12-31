@@ -1,6 +1,8 @@
 """K2 fit driver (``k2_fit``): the row likelihood and its gradient, the expected information, the gauges and the
 degenerate T1 combination, closure on a synthetic linearised problem in float32 and float64, and the K7 closure through
 the real forward on the synthetic layer (slow)."""
+import json
+
 import numpy as np
 import pytest
 
@@ -575,6 +577,8 @@ def test_closure_through_the_forward_holds_geometry(dtype):
     res = c["fit"]
     assert res["converged"] and res["info_error"] is None, _diag(res)
     assert res["held_fixed"] == list(F.GLOBALS[:F.G])
+    assert all(isinstance(nm, str) for d in res["null_directions"] for nm, _ in d)  # loadings, not the T1 vectors
+    json.dumps(F.report(res, NOM), allow_nan=True, default=float)    # as the CLI writes it
     np.testing.assert_allclose(res["x"][:F.G], c["truth"][:F.G], rtol=0, atol=1e-9)   # held through V: rounding
     assert F.held_mask(res["V"], len(res["x"]))[:F.G].all()
     assert c["pulls"] and all(abs(v) < 4 for v in c["pulls"].values()), f"{c['pulls']} {_diag(res)}"

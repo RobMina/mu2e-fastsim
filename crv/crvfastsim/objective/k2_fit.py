@@ -1300,8 +1300,8 @@ def fit_problem_rows(make_problem, layout, x0, nom, *, dtype="float64", prior=No
                 raise ValueError("the start has a non-finite NLL: no information to set the held directions")
             gauge = fixed + gauge_directions(layout, H0, prob)
             V0 = _orth(gauge, layout.n)
-            nulls, t1 = t1_block(layout, H0, V0, t1_null, prob) if t1_null else ([], None)
-            V = _orth(gauge + nulls, layout.n)
+            t1_dirs, t1 = t1_block(layout, H0, V0, t1_null, prob) if t1_null else ([], None)
+            V = _orth(gauge + t1_dirs, layout.n)
             f_acc, x_acc = ev(prob, layout, x, nom, dtype=dtype, prior=prior, info=False)[0], x.copy()
         res = scoring(prob, layout, x, nom, V=V, dtype=dtype, prior=prior, max_iter=max_iter, tol=scoring_tol, log=log,
                       evaluator=ev)
