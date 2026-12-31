@@ -1,4 +1,5 @@
-"""TS transfer library (opt-in approximation W1 ``ts_transport_library=library``): TS entrance -> DS entrance plane.
+"""TS transfer library (approximation W1 ``ts_transport_library``: the default on a CPU device, level platform, and
+level library on any device): TS entrance -> DS entrance plane.
 
 The W1 chain (:mod:`beamfastsim.tsdevice`) transports every TS-entrance state through the TS on the device
 (``transport_ts``) and starts the DS stage (``transport_ds``) on the muons that reach the DS plane (z = geom.z_end, on
@@ -71,12 +72,26 @@ call size.
     dl = to_device(load(path, identity), dtype)
     ts, ds = run_chain_library(chain, dl, x, p, t, pdg, seed)   # device: library TS, then tsdevice.transport_ds
 
+The shipped library: :data:`REGISTRY` names it (:data:`SHIPPED`, a release asset of the repository, downloaded into
+the cache :data:`CACHE_ENV`, else MU2EFS_LIBRARY_CACHE, else ~/.cache/mu2efastsim/libraries/tslib, on first use,
+its sha256 and content hash pinned). TSLIB_PATH, when
+set, names another library file instead (development libraries; the run records its content hash either way).
+:func:`library_path` resolves the two. The default level of the W1 chain on a CPU device (platform) and level library
+draw from it: tsdevice.bench_chain and the tsdevice CLI (``--ts-library``), and the library-only bench entry below.
+
+Known systematic of the shipped library (v1, 20M donors from 2 x 4 x 2.5M jittered starts of the development
+lineages, p_weight 2), held out against the transported TS on 25,334 TS entrances x 8 seeds with the 10 mm DS step:
+the DS-entrance y of entering muons is low by 1.3-1.7 mm (about 3 mm in the lowest-|p| fifth), against a 48 mm spread
+of y; x, p, pT, t, the counts, the foil profile and the stop-time quantiles agree. The fidelity record is in
+``beam/docs/tslib.md``.
+
 CLI (training records with the TSDEV_* chain, then the library; or the two steps in two jobs):
   python -m beamfastsim.tslib build --reference DEV.npz --n N --frac F --seed S --out LIB.npz [--dtype ...]
   python -m beamfastsim.tslib records --reference DEV.npz --n N --frac F --seed S --out REC.npz [--dtype ...]
   python -m beamfastsim.tslib build --records REC.npz [REC2.npz ...] --out LIB.npz [--p-weight W] [--p-tail Q]
 Bench entry: ``beamfastsim.tslib:bench_chain`` with ``--prepare beamfastsim.tslib:bench_prepare`` and
-``--approx ts_transport_library=library``, the library from TSLIB_PATH. Mu2e frame, mm, ns, MeV.
+``--approx ts_transport_library=library`` (the library on any device), the library from :func:`library_path`; the
+tsdevice entry draws from it at the default level on a CPU device. Mu2e frame, mm, ns, MeV.
 """
 import argparse
 import json
@@ -92,6 +107,7 @@ import jax.numpy as jnp
 from mu2efastsim.library import hashing as LH
 from mu2efastsim.library import store as LS
 from mu2efastsim.library.domain import DomainCounter, OutOfDomain
+from mu2efastsim.library.registry import Registry, default_cache
 
 from . import entrylib as EL, tsdevice as TD, tsphysics as phys
 
@@ -125,7 +141,11 @@ NO_DONOR = len(TD.FATES)        # fate of a query without any donor of its speci
 FATES = TD.FATES + ("no_donor",)
 LIFE_TAG = 0x7FFFFFF1           # folded into each query's key for its DS-entrance lifetime
 PICK_TAG = 0x7FFFFFF2           # folded into each query's key for its two donor-pick uniforms
-SOURCE = "TSLIB_PATH"           # the level's argument: the bench entry reads the library file from this variable
+LIBRARY = "library"             # the argument of level library (ts_library=); level transport sets "transport"
+SOURCE = "TSLIB_PATH"           # a library file other than the shipped one (development libraries), when set
+SHIPPED = NAME                  # the registry name of the shipped library (its highest version)
+REGISTRY = Path(__file__).resolve().parent / "data" / "tslib_registry.json"
+CACHE_ENV = "MU2EFS_TSLIB_CACHE"     # download cache of the shipped library (else the library cache, tslib/)
 IDENTITY_ENV = ("TSDEV_GDML", "TSDEV_FIELD_CONFIG", "TSDEV_OFFLINE_ROOT", "TSDEV_MAPS")
 
 
@@ -404,13 +424,15 @@ def manifest(tab, **provenance):
         name=NAME, subsystem="beam", version=1, kind="transfer",
         description="TS transfer: TS-entrance state (species, |p| bin, cos(theta), x, y, u_x, u_y, |p|) -> DS "
                     "entrance plane state as a muon or not, drawn whole from the nearest training donors of the fast "
-                    "TS transport (opt-in approximation W1 ts_transport_library=library); the TS geometry, field and "
-                    "TS settings are pinned by identity.",
+                    "TS transport (approximation W1 ts_transport_library: the default on a CPU device, and level "
+                    "library); the TS geometry, field and TS settings are pinned by identity.",
         axes=[], outputs=outputs,
         dtype=dict(storage={"keys and outputs": str(tab["keys"].dtype), "edges and spreads": "float64",
                             "indices": "int64"}, compute=["float32", "float64"],
                    notes="keys and outputs cast to the compute dtype on the device; indices int64 (JAX x64); the "
-                         f"training chain ran in {tab['train_dtype']}"),
+                         f"training chain ran in {tab['train_dtype']}; the per-donor outputs have one row per donor "
+                         "and the cell table (keys, skey, order) two, each donor once in its fine cell and once in "
+                         "its coarse cell"),
         rng=dict(host="numpy.random.Generator: two uniforms and one exponential per row (sample_numpy)",
                  device="jax.random key: split into a pick key and a lifetime key, each giving one key per query "
                         "index (tsdevice.particle_keys) for its two uniforms and its lifetime; the chain passes its "
@@ -474,10 +496,49 @@ def save(path, tab, **provenance):
     return LS.save(Path(path), tab, manifest(tab, **provenance))
 
 
-def load(path, identity):
+def registry(path=None, cache=None):
+    """The TS library registry (file, sha256, content hash, TS identity and release asset URL per library; path None:
+    :data:`REGISTRY`)."""
+    return Registry.read(REGISTRY if path is None else path, cache=cache or default_cache(CACHE_ENV, "tslib"))
+
+
+def library_path(download=True, identity=None):
+    """The library file of level platform (on a CPU) and level library: TSLIB_PATH when set, else the shipped
+    library (:data:`SHIPPED` in :data:`REGISTRY`, fetched into the cache, sha256 checked). Returns (path, the content
+    hash to pin or None for a TSLIB_PATH file). identity: the run's TS identity (:func:`ts_identity`); a registered
+    library built for another is refused (:class:`LibraryMismatch`) before it is downloaded."""
+    own = os.environ.get(SOURCE)
+    if own:
+        return Path(own), None
+    reg = registry()
+    key = reg.find(SHIPPED)
+    built = reg.entries[key].get("identity")
+    if identity is not None and built is not None and str(built) != str(identity):
+        raise LibraryMismatch(f"the shipped {NAME} ({key}) is built for another TS geometry, field or TS settings "
+                              f"({built} != {identity})")
+    return reg.fetch(key, download=download), reg.entries[key]["content_hash"]
+
+
+def domain_refusals(lib, x, p, pdg):
+    """Rows the library would refuse (:func:`_codes`: species, |p|, entrance plane z), as {axis: count}; empty when it
+    answers every row."""
+    codes = np.asarray(_codes(np, float(lib["z_lo"]), float(lib["z_hi"]), np.asarray(x, float),
+                              np.asarray(p, float), np.asarray(pdg)))
+    names = {1: "species (pdg)", 2: "momentum |p| > 0", 3: "entrance plane z"}
+    return {names[c]: int(np.sum(codes == c)) for c in (1, 2, 3) if np.any(codes == c)}
+
+
+def content_hash(path):
+    """The content hash in a library file's manifest (read from the manifest alone; :func:`load` checks it)."""
+    with np.load(Path(path), allow_pickle=False) as z:
+        return json.loads(str(z["__manifest__"]))["content_hash"]
+
+
+def load(path, identity, pin=None):
     """The library (arrays, read-only), checked against the run's TS identity (:func:`ts_identity`, or the tag it was
-    built with). Another schema or identity is refused."""
-    t = LS.load(Path(path), expect={"name": NAME}).as_dict()
+    built with) and, when given, its pinned content hash ``pin``. Another schema, identity or content is refused."""
+    expect = {"name": NAME} if pin is None else {"name": NAME, "content_hash": pin}
+    t = LS.load(Path(path), expect=expect).as_dict()
     if int(t["schema"]) != SCHEMA:
         raise LibraryMismatch(f"{path}: {NAME} schema {int(t['schema'])}, this code reads schema {SCHEMA}; rebuild "
                               "the library from its training records")
@@ -832,33 +893,38 @@ _BENCH = {}
 
 
 def _bench_library(dtype):
-    path = TD._env(SOURCE)
-    key = (path, dtype, os.environ.get("TSLIB_WINDOW_CAP")) + tuple(os.environ.get(n) for n in IDENTITY_ENV)
+    """The bench library on the device in ``dtype`` (:func:`library_path`, checked against the TSDEV_* chain's
+    identity with the default TS Settings; TSLIB_WINDOW_CAP caps the candidate window), loaded once per process."""
+    key = (os.environ.get(SOURCE), dtype, os.environ.get("TSLIB_WINDOW_CAP")) + tuple(
+        os.environ.get(n) for n in IDENTITY_ENV)
     if key not in _BENCH:
         cap = os.environ.get("TSLIB_WINDOW_CAP")
-        _BENCH[key] = to_device(load(path, env_identity()), dtype, window_cap=int(cap) if cap else None)
+        path, pin = library_path()
+        _BENCH[key] = to_device(load(path, env_identity(), pin), dtype, window_cap=int(cap) if cap else None)
     return _BENCH[key]
 
 
 def bench_prepare(n, seed=None):
-    """Shared-timer prepare: tsdevice.bench_prepare's inputs and chain (TSDEV_* variables) and the library from
-    TSLIB_PATH on the device in the chain's dtype, checked against the TSDEV_* chain's identity with the default TS
-    Settings (loaded once per process)."""
+    """Shared-timer prepare: tsdevice.bench_prepare's inputs and chain (TSDEV_* variables) and the library
+    (:func:`library_path`) on the device in the chain's dtype, checked against the TSDEV_* chain's identity with the
+    default TS Settings (loaded once per process)."""
     prepared = TD._bench_prepare(n, seed)     # the library replaces the TS stage: TSDEV_ELOSS_DTYPE is its identity's
     return (prepared[0], _bench_library(prepared[0].dtype)) + tuple(prepared[1:])
 
 
 def bench_chain(prepared, seed=20261107, ts_library=None, ds=None, ds_long=0.0):
-    """Shared-timer entry point: one full pass TS entrance -> stops with the library TS (:func:`run_chain_library`);
-    returns the device stop arrays as tsdevice.bench_chain. ts_library: the argument of approximation
-    ts_transport_library=library (``"TSLIB_PATH"``); without it the entry refuses to run, so a run's approximation
-    record always says library. A seeded prepare (fresh inputs) carries the seed of its pass. The DS stage takes the
-    DS approximations as tsdevice.bench_chain does: a DS step ds (ds_step; None: the chain's 5 mm) and ds_long other
-    than 0 (ds_long_step) run on a chain built once for them. The TS stage approximations (ts_vacuum_step,
+    """Shared-timer entry point: one full pass TS entrance -> stops with the library TS (:func:`run_chain_library`) on
+    any device; returns the device stop arrays as tsdevice.bench_chain. ts_library: the argument of approximation
+    ts_transport_library=library (:data:`LIBRARY`); without it the entry refuses to run, so a run's approximation
+    record always says library (tsdevice.bench_chain draws from the library at the default level on a CPU). A seeded
+    prepare (fresh inputs) carries the seed of its pass. The DS stage takes the DS approximations as
+    tsdevice.bench_chain does: a DS step ds (ds_step; None: the chain's 5 mm here, where tsdevice.bench_chain takes
+    the CPU library chain's 10 mm) and ds_long other than 0
+    (ds_long_step) run on a chain built once for them. The TS stage approximations (ts_vacuum_step,
     ts_material_step, ts_eloss_dtype) are not keywords here, so the bench refuses a level of them: the library
     replaces the TS stage, and its training settings are part of the identity it was checked against."""
-    if ts_library != SOURCE:
-        raise ValueError("tslib.bench_chain draws the TS stage from the library at TSLIB_PATH: select it with "
+    if ts_library != LIBRARY:
+        raise ValueError("tslib.bench_chain draws the TS stage from the library on any device: select it with "
                          "--approx ts_transport_library=library")
     chain, dl, (x, p, t, pdg) = prepared[:3]
     if (ds, ds_long) != (None, 0.0):
@@ -944,10 +1010,12 @@ def main(argv=None):
                 window_cap=a.window_cap, p_weight=a.p_weight, p_tail=a.p_tail)
     provenance = dict(
         seeds={f"records{i}": dict(jitter=[m["seed"], 1], transport=m["seed"]) for i, m in enumerate(metas)},
-        source=dict(samples=[dict(dataset=ref, selection=f"{m['n']} jittered starts (frac {m['frac']})",
-                                  events=m["n"]) for m in metas for ref in m["references"]],
-                    description="TS-entrance starts drawn from the references with replacement and smeared "
-                                "(tslib.jitter_starts), transported by the fast TS (tsdevice.transport_ts)"))
+        source=dict(samples=[dict(dataset=" + ".join(m["references"]), events=m["n"],
+                                  selection=f"{m['n']} jittered starts (frac {m['frac']}) drawn with replacement from "
+                                            "the joined references") for m in metas],
+                    description="one sample per records file: TS-entrance starts drawn with replacement from the "
+                                "file's references joined and smeared (tslib.jitter_starts), transported by the fast "
+                                "TS (tsdevice.transport_ts); one donor per start"))
     Path(a.out).parent.mkdir(parents=True, exist_ok=True)
     save(a.out, tab, **provenance)
     print(json.dumps(dict(identity=m0["identity"], records=len(rec["fate"]), entering=int(np.sum(tab["enter"])),

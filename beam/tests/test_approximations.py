@@ -296,6 +296,7 @@ def test_tsdevice_stock_ds_entrance_reaches_the_ds_only_arm(monkeypatch, tmp_pat
                p=np.ones((n, 3)), t=np.zeros(n), stock_x=np.zeros((n, 3)), stock_p=np.ones((n, 3)),
                stock_t=np.zeros(n), stock_pdg=np.full(n, 13), stock_reached=np.ones(n, bool))
     called = []
+    monkeypatch.setattr(dev, "_on_cpu", lambda: False)     # the transported TS (the CPU default draws a library)
     monkeypatch.setattr(dev, "load_chain", lambda *a, **k: object())
     monkeypatch.setattr(dev, "load_references", lambda refs, limit: ref)
 
@@ -334,6 +335,7 @@ def test_tsdevice_vacuum_step_level_reaches_the_settings(monkeypatch, tmp_path):
         seen.append((st.vacuum_step_mm, st.vacuum_turn_cap))
         ds_seen.append(k["ds_prm"].ds)
         raise Reached
+    monkeypatch.setattr(dev, "_on_cpu", lambda: False)     # the transported TS (the CPU default draws a library)
     monkeypatch.setattr(dev, "load_chain", load_chain)
     monkeypatch.setattr(dev, "load_references", lambda refs, limit: ref)
     base = ["--reference", "r", "--gdml", "g", "--field-config", "f", "--offline-root", "o", "--maps", "m",
@@ -343,11 +345,11 @@ def test_tsdevice_vacuum_step_level_reaches_the_settings(monkeypatch, tmp_path):
         with pytest.raises(Reached):
             dev.main(base + extra)
     assert seen == [(20.0, 0.1), (20.0, 0.1), (20.0, 0.0), (0.0, 0.1), (20.0, 0.0), (0.0, 0.1)]
-    assert ds_seen == [5.0, 5.0, 5.0, 5.0, 10.0, 5.0]     # ds_step: the W1 chain keeps 5 mm at the default level
+    assert ds_seen == [5.0, 5.0, 5.0, 5.0, 10.0, 5.0]     # ds_step: the transported W1 chain keeps 5 mm by default
     assert BA.W1.select("fast").apply_kwargs({}) == {"vacuum_turn_cap": 0.0, "material_step": 1.0,
                                                      "eloss_dtype": "float32", "ds": 10.0, "ds_long": 20.0}
     assert BA.W1.select("fidelity").apply_kwargs({}) == {"arm": "stock-ds", "vacuum_step": 0.0, "ds": 5.0,
-                                                         "ds_long": 0.0}
+                                                         "ds_long": 0.0, "ts_library": "transport"}
     assert BA.W1.select("default").apply_kwargs({}) == {}
 
 
@@ -375,6 +377,7 @@ def test_ts_material_step_and_eloss_dtype_levels_reach_the_chain(monkeypatch, tm
         sel = from_args(*a, **k)
         records.append(sel)
         return sel
+    monkeypatch.setattr(dev, "_on_cpu", lambda: False)     # the transported TS (the CPU default draws a library)
     monkeypatch.setattr(dev, "load_chain", load_chain)
     monkeypatch.setattr(dev, "load_references", lambda refs, limit: ref)
     monkeypatch.setattr(A, "from_args", recording)
@@ -437,7 +440,7 @@ def test_tsdevice_bench_reads_the_eloss_dtype_only_from_its_keyword(monkeypatch)
     monkeypatch.setattr(dev, "run_chain", lambda chain, *a: (chain, chain))
     for kw in ({}, {"eloss_dtype": None}, {"eloss_dtype": "default"}, {"material_step": 0.25}):
         with pytest.raises(AttributeError):          # the stub chain has no fates: the call reached run_chain
-            dev.bench_chain(("prepared", (1, 2, 3, 4)), **kw)
+            dev.bench_chain(("prepared", (1, 2, 3, 4)), ts_library="transport", **kw)
     # tslib's prepare (the library replaces the TS stage) does not refuse TSDEV_ELOSS_DTYPE
     from beamfastsim import tslib
     monkeypatch.setattr(dev, "ELOSS_DTYPE", "float32")

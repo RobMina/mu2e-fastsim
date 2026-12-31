@@ -472,32 +472,213 @@ def test_bench_hooks(monkeypatch, toy, dtype, fdt, idt):
     monkeypatch.setattr(TL, "run_chain_library", fake)
     with pytest.raises(ValueError, match="ts_transport_library=library"):
         TL.bench_chain(prepared)
-    assert len(TL.bench_chain(prepared, ts_library=TL.SOURCE)) == 5
-    TL.bench_chain(TL.bench_prepare(6, seed=2), seed=1, ts_library=TL.SOURCE)
+    assert len(TL.bench_chain(prepared, ts_library=TL.LIBRARY)) == 5
+    TL.bench_chain(TL.bench_prepare(6, seed=2), seed=1, ts_library=TL.LIBRARY)
     assert seen == [20261107, 2] and chains == [chain, chain]
     # the DS approximations build the DS stage's chain (ds_step, ds_long_step); the default builds none; the TS step
     # settings are not keywords (the bench refuses ts_vacuum_step levels for the library entry)
     del built[:]
-    TL.bench_chain(prepared, ts_library=TL.SOURCE, ds=10.0, ds_long=20.0)
-    TL.bench_chain(prepared, ts_library=TL.SOURCE, ds=None, ds_long=0.0)
+    TL.bench_chain(prepared, ts_library=TL.LIBRARY, ds=10.0, ds_long=20.0)
+    TL.bench_chain(prepared, ts_library=TL.LIBRARY, ds=None, ds_long=0.0)
     assert built == [dict(ds=10.0, ds_long=20.0)] and chains[2:] == [ds_chain, chain]
     assert not {"vacuum_step", "vacuum_turn_cap"} & set(inspect.signature(TL.bench_chain).parameters)
 
 
-def test_the_w1_level_reaches_only_the_tslib_entry(tmp_path, capsys):
-    """ts_transport_library=library sets the tslib bench entry's argument; the default and the presets set nothing
-    of it; the tsdevice CLI has no such option and refuses the level."""
+def test_the_w1_level_sets_the_tsdevice_and_tslib_arguments():
+    """ts_transport_library: the default (platform) sets nothing; transport and library set ts_library, a keyword of
+    the tsdevice bench entry and an option of its CLI; the library entry takes level library."""
     a = BA.W1.get("ts_transport_library")
-    assert a.default == "transport" and a.fidelity == "transport" and a.levels == ("transport", "library")
-    assert set(a.sets["library"]) <= set(inspect.signature(TL.bench_chain).parameters)
-    assert BA.W1.select("default", {"ts_transport_library": "library"}).apply_kwargs({}) == {"ts_library": TL.SOURCE}
-    for preset in ("default", "fast", "fidelity"):
+    assert a.default == "platform" and a.fidelity == "transport" and a.levels == ("platform", "transport", "library")
+    assert a.sets == {"transport": {"ts_library": "transport"}, "library": {"ts_library": TL.LIBRARY}}
+    for entry in (TD.bench_chain, TL.bench_chain):
+        assert "ts_library" in inspect.signature(entry).parameters
+    for level in ("transport", "library"):
+        assert BA.W1.select("default", {"ts_transport_library": level}).apply_kwargs({}) == {"ts_library": level}
+    for preset in ("default", "fast"):
         assert "ts_library" not in BA.W1.select(preset).apply_kwargs({})
+    assert BA.W1.select("fidelity").apply_kwargs({}).get("ts_library") == "transport"
+
+
+def test_platform_level_draws_on_a_cpu_with_the_default_ts_settings(monkeypatch):
+    """platform: the library on a CPU device with the default TS settings, the transport otherwise; the explicit
+    levels hold on any device; level library with other TS settings is refused."""
+    assert TD.ts_library_level(None, True, "cpu") == "library"
+    assert TD.ts_library_level(None, True, "gpu") == "transport"
+    assert TD.ts_library_level(None, False, "cpu") == "transport"
+    assert TD.ts_library_level("transport", True, "cpu") == "transport"
+    assert TD.ts_library_level("library", True, "gpu") == "library"
+    with pytest.raises(ValueError, match="default TS settings"):
+        TD.ts_library_level("library", False, "cpu")
+    with pytest.raises(ValueError):
+        TD.ts_library_level("TSLIB_PATH", True, "cpu")
+    for cpu, level in ((True, "library"), (False, "transport")):
+        monkeypatch.setattr(TD, "_on_cpu", lambda cpu=cpu: cpu)
+        assert TD.ts_library_level() == level
+
+
+@pytest.mark.parametrize("cpu", (True, False))
+def test_tsdevice_bench_default_level(monkeypatch, cpu):
+    """tsdevice.bench_chain at the default level: on a CPU the library chain with the 10 mm DS step (a chain built
+    once for it), elsewhere the transported chain on the prepared one; transport and library hold on any device;
+    TS settings other than the defaults transport the TS at the default level."""
+    monkeypatch.setattr(TD, "_on_cpu", lambda: cpu)
+    steps = [TD.dst.DS_STEP_CPU_MM]
+    monkeypatch.setattr(TD, "w1_cpu_ds_step", lambda *a: steps[0])
+    monkeypatch.setenv("TSDEV_DS_GEOM", "g")
+    monkeypatch.setenv("TSDEV_DS_OFFLINE_ROOT", "o")
+    chain, ds_chain = TD.Chain(None, None, None, None), TD.Chain(None, None, None, None, dtype="float32")
+    built, ran = [], []
+    monkeypatch.setattr(TD, "_bench_resident", lambda *a: built.append(a) or (None, ds_chain))
+    monkeypatch.setattr(TL, "_bench_library", lambda dtype: ("dl", dtype))
+    out = (jnp.zeros(1),) * 5
+    state = TD.dst.State(*(jnp.zeros(1) for _ in TD.dst.State._fields))
+
+    def library(chain_, dl, *a):
+        ran.append(("library", chain_, dl))
+        return TL.LibraryTS(*(jnp.zeros(1) for _ in TL.LibraryTS._fields)), state
+
+    def transport(chain_, *a):
+        ran.append(("transport", chain_))
+        return TL.LibraryTS(*(jnp.zeros(1) for _ in TL.LibraryTS._fields)), state
+    monkeypatch.setattr(TL, "run_chain_library", library)
+    monkeypatch.setattr(TD, "run_chain", transport)
+    prepared = (chain, (jnp.zeros((1, 3)), jnp.zeros((1, 3)), jnp.zeros(1), jnp.zeros(1, jnp.int32)))
+    assert len(TD.bench_chain(prepared)) == len(out)
+    if cpu:
+        assert ran[-1] == ("library", ds_chain, ("dl", "float32"))
+        assert built[-1][2] == TD.dst.DS_STEP_CPU_MM
+    else:
+        assert ran[-1] == ("transport", chain) and not built
+    TD.bench_chain(prepared, ts_library="transport")
+    assert ran[-1][0] == "transport"
+    TD.bench_chain(prepared, ts_library="library", ds=5.0)
+    assert ran[-1][0] == "library" and built[-1][2] == 5.0
+    TD.bench_chain(prepared, material_step=1.0)
+    assert ran[-1][0] == "transport"
+    with pytest.raises(ValueError, match="default TS settings"):
+        TD.bench_chain(prepared, ts_library="library", material_step=1.0)
+    if cpu:                     # a target with a foil gap below 10 mm keeps the 5 mm step: no chain rebuilt
+        steps[0], n = TD.dst.DS_STEP_MM, len(built)
+        TD.bench_chain(prepared)
+        assert ran[-1] == ("library", chain, ("dl", "float64")) and len(built) == n
+
+
+def test_library_path_takes_tslib_path_else_the_registered_library(monkeypatch, tmp_path, toy):
+    """library_path: TSLIB_PATH when set (no pin), else the registry's shipped library from the cache, pinned by its
+    content hash; load refuses another content than the pinned one."""
+    from mu2efastsim.library.registry import Registry
+    _, tab = toy
+    monkeypatch.setenv(TL.SOURCE, str(tmp_path / "own.npz"))
+    assert TL.library_path() == (tmp_path / "own.npz", None)
+    monkeypatch.delenv(TL.SOURCE)
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    TL.save(cache / "lib.npz", tab)
+    reg = Registry(cache=cache, path=tmp_path / "reg.json")
+    reg.add("beam.tslib-ts-v1", reg.entry(cache / "lib.npz", url="https://example.invalid/lib.npz", identity="toy-ts"))
+    reg.write()
+    monkeypatch.setattr(TL, "REGISTRY", tmp_path / "reg.json")
+    monkeypatch.setenv(TL.CACHE_ENV, str(cache))
+    path, pin = TL.library_path(download=False)
+    assert path == cache / "lib.npz" and pin == TL.content_hash(path)
+    assert TL.library_path(download=False, identity="toy-ts")[0] == path
+    (cache / "lib.npz").rename(cache / "away.npz")        # another identity is refused before any fetch
+    with pytest.raises(TL.LibraryMismatch):
+        TL.library_path(download=True, identity="another-ts")
+    (cache / "away.npz").rename(cache / "lib.npz")
+    assert TL.load(path, "toy-ts", pin)["schema"] == TL.SCHEMA
+    with pytest.raises(Exception, match="content_hash"):
+        TL.load(path, "toy-ts", "0" * 64)
+
+
+def test_the_shipped_library_is_registered():
+    """The registry names the shipped library: one entry of NAME, a release asset under its tag, with sha256 and
+    content hash."""
+    reg = TL.registry()
+    key = reg.find(TL.SHIPPED)
+    e = reg.entries[key]
+    assert e["name"] == TL.NAME and int(e["version"]) >= 1
+    assert e["url"].endswith(f"/lib-{TL.NAME}-v{int(e['version'])}/{e['file']}")
+    assert len(e["sha256"]) == 64 and len(e["content_hash"]) == 64
+
+
+class Reached(Exception):
+    pass
+
+
+def test_tsdevice_cli_default_level(monkeypatch, tmp_path):
+    """The tsdevice CLI at the default level: on a CPU with the default TS settings it loads the library
+    (tslib.library_path with the run's TS identity), takes the CPU DS step and records both effective levels; other
+    TS settings, the transport level or a GPU transport the TS; a library that cannot serve the run (another
+    identity, inputs out of its domain) falls back to the transport with the reason recorded at the default level and
+    is refused at level library; --ts-library library on the stock-ds arm is refused; raw options are recorded."""
+    from mu2efastsim import approximations as A
+    n = 2
+    ref = dict(id=np.arange(n), shard=np.zeros(n), pdg=np.full(n, 13), batch=np.zeros(n), x=np.zeros((n, 3)),
+               p=np.ones((n, 3)), t=np.zeros(n))
+    monkeypatch.setattr(TD, "_on_cpu", lambda: True)
+    monkeypatch.setattr(TD, "ELOSS_DTYPE", "default")
+    monkeypatch.setattr(TD, "load_references", lambda refs, limit: ref)
+    monkeypatch.setattr(TD, "w1_cpu_ds_step", lambda *a: TD.dst.DS_STEP_CPU_MM)
+    monkeypatch.setattr(TL, "library_path", lambda identity=None: (tmp_path / "lib.npz", "pin"))
+    monkeypatch.setattr(TL, "ts_identity", lambda *a: ("ident", a[4]))
+    monkeypatch.setattr(TL, "domain_refusals", lambda lib, x, p, pdg: {})
+    loads, chains, records = [], [], []
+
+    def load(path, ident, pin):
+        loads.append((path, ident, pin))
+        return "lib"
+    monkeypatch.setattr(TL, "load", load)
+
+    def load_chain(*a, **k):
+        chains.append(k["ds_prm"].ds)
+        raise Reached
+    monkeypatch.setattr(TD, "load_chain", load_chain)
+    from_args = A.from_args
+    monkeypatch.setattr(A, "from_args", lambda *a, **k: records.append(from_args(*a, **k)) or records[-1])
     base = ["--reference", "r", "--gdml", "g", "--field-config", "f", "--offline-root", "o", "--maps", "m",
             "--ds-geom", "d", "--ds-map", "dm", "--out", str(tmp_path / "o.npz")]
+
+    def run(extra):
+        n0 = len(loads)
+        with pytest.raises(Reached):
+            TD.main(base + extra)
+        return len(loads) > n0, chains[-1], records[-1].effective_levels(), records[-1].record()
+    lib, ds, lv, _ = run([])
+    assert lib and ds == 10.0 and lv["ts_transport_library"] == "library" and lv["ds_step"] == "coarse"
+    lib, ds, lv, _ = run(["--material-step", "1"])
+    assert not lib and ds == 5.0 and lv["ts_transport_library"] == "transport" and lv["ds_step"] == "platform"
+    lib, ds, lv, _ = run(["--approx", "ts_transport_library=transport"])
+    assert not lib and ds == 5.0 and lv["ts_transport_library"] == "transport"
+    lib, ds, lv, _ = run(["--approx", "ts_transport_library=library", "--ds", "5"])
+    assert lib and ds == 5.0 and lv["ds_step"] == "fine"
+    lib, ds, lv, _ = run(["--approx", "ds_step=fine"])
+    assert lib and ds == 5.0 and lv["ds_step"] == "fine"
+    lib, ds, lv, _ = run(["--dtype", "float32", "--eloss-dtype", "float32"])   # a float32 chain: the default TS
+    assert lib and lv["ts_transport_library"] == "library"
+    monkeypatch.setattr(TD, "_on_cpu", lambda: False)
+    lib, ds, lv, _ = run([])
+    assert not lib and ds == 5.0 and lv["ts_transport_library"] == "transport"
+    lib, ds, lv, _ = run(["--ts-library", "library"])            # raw option on a GPU: the record says library
+    assert lib and ds == 5.0 and lv["ts_transport_library"] == "library"
+    monkeypatch.setattr(TD, "_on_cpu", lambda: True)
+    lib, ds, lv, _ = run(["--ts-library", "transport"])          # raw option on a CPU: the record says transport
+    assert not lib and lv["ts_transport_library"] == "transport"
+    with pytest.raises(SystemExit):              # level library takes the default TS settings only
+        TD.main(base + ["--approx", "ts_transport_library=library", "--step", "2.0"])
     with pytest.raises(SystemExit):
-        TD.main(base + ["--approx", "ts_transport_library=library"])
-    assert "ts_library" in capsys.readouterr().err
+        TD.main(base + ["--arm", "stock-ds", "--approx", "ts_transport_library=library"])
+
+    def mismatch(*a):
+        raise TL.LibraryMismatch("built for another TS")
+    for name, fake in (("load", mismatch), ("domain_refusals", lambda *a: {"entrance plane z": 2})):
+        monkeypatch.setattr(TL, name, fake)
+        lib, ds, lv, rec = run([])               # the default level falls back to the transport, saying why
+        assert lv["ts_transport_library"] == "transport" and ds == 5.0
+        assert "no usable TS library" in json.dumps(rec)
+        with pytest.raises(SystemExit, match="ts_transport_library=transport"):
+            TD.main(base + ["--approx", "ts_transport_library=library"])
+        monkeypatch.setattr(TL, name, load if name == "load" else (lambda *a: {}))
 
 
 def test_nearest_occupied_cell_of_the_same_species():
@@ -662,6 +843,27 @@ def test_build_cli_takes_the_fine_bins_and_the_cap(tmp_path, capsys):
     assert printed["nf"] == 3 and printed["window"] <= 8 and printed["fine_cells"] > 0
     lib = TL.load(tmp_path / "lib.npz", "toy-ts")
     assert np.asarray(lib["fine_inner"]).shape == (4, 4, 2) and int(lib["window"]) <= 8
+
+
+def test_build_cli_records_one_sample_per_records_file(tmp_path, capsys):
+    """The manifest's source lists one sample per records file (its references joined), so the sample events add up to
+    the donors, however many references a file drew from."""
+    from mu2efastsim.library import store as LS
+    rng = np.random.default_rng(17)
+    paths = []
+    for seed in (5, 6):
+        rec = _toy_records(*_starts(rng, 2000))
+        meta = dict(identity="toy-ts", dtype="float64", seed=seed, references=["a.npz", "b.npz"], n=2000, frac=0.1,
+                    settings={})
+        paths.append(str(tmp_path / f"rec{seed}.npz"))
+        TL.save_records(paths[-1], rec, meta)
+    TL.main(["build", "--records", *paths, "--out", str(tmp_path / "lib.npz")])
+    capsys.readouterr()
+    m = LS.load(tmp_path / "lib.npz").manifest
+    samples = m["source"]["samples"]
+    assert [x["dataset"] for x in samples] == ["a.npz + b.npz"] * 2
+    assert sum(x["events"] for x in samples) == m["arrays"]["dp"]["shape"][0] == 4000
+    assert m["arrays"]["keys"]["shape"][0] == 2 * 4000 and "once in its coarse cell" in m["dtype"]["notes"]
 
 
 def test_p_edges_span_the_training_bulk_not_its_outliers():

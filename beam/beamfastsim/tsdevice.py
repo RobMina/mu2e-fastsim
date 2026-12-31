@@ -89,6 +89,35 @@ def _on_cpu():
     return jax.default_backend() == "cpu"
 
 
+def ts_library_level(ts_library=None, ts_default=True, platform=None):
+    """The TS stage of the W1 chain (approximation ts_transport_library): "library" or "transport". ts_library: the
+    level's argument, "transport" or "library" (tslib.LIBRARY), None at the default level platform, which draws from
+    the library on a CPU device when the TS settings are the defaults the library was trained with (ts_default) and
+    transports otherwise. platform: a JAX platform name (default: that of the backend). Level library with TS
+    settings other than the defaults is refused: the library replaces the TS stage and was trained with them."""
+    if ts_library not in (None, "transport", "library"):
+        raise ValueError(f"ts_library: 'transport' or 'library', not {ts_library!r}")
+    if ts_library == "library" and not ts_default:
+        raise ValueError("ts_transport_library=library replaces the TS stage, so it takes the default TS settings "
+                         "only (ts_vacuum_step, ts_material_step, ts_eloss_dtype and the TS step)")
+    if ts_library is not None:
+        return ts_library
+    cpu = _on_cpu() if platform is None else platform == "cpu"
+    return "library" if cpu and ts_default else "transport"
+
+
+_W1_CPU_DS_STEP = {}
+
+
+def w1_cpu_ds_step(ds_geom_file, ds_offline_root):
+    """The DS step of the W1 chain with the library TS on a CPU device (approximation ds_step, level platform):
+    transport.b3_ds_step on a CPU for the DS geometry, so a target with a foil gap below 10 mm keeps 5 mm."""
+    key = (str(ds_geom_file), str(ds_offline_root))
+    if key not in _W1_CPU_DS_STEP:
+        _W1_CPU_DS_STEP[key] = dst.b3_ds_step("cpu", dsgeometry.from_offline(ds_geom_file, ds_offline_root))
+    return _W1_CPU_DS_STEP[key]
+
+
 def default_min_bucket():
     """TS lane-bucket floor once the inputs are exhausted: TSDEV_MIN_BUCKET, else 1024 on a GPU (an iteration costs
     about the same at any lane count, so fewer compiled shapes win) and 16 on a CPU (the cost is per lane, so the
@@ -1155,21 +1184,35 @@ def _bench_prepare(n, seed=None):
 
 
 def bench_chain(prepared, seed=20261107, vacuum_step=_VS, vacuum_turn_cap=_VT, ds=None, ds_long=0.0,
-                material_step=_MS, eloss_dtype=None):
+                material_step=_MS, eloss_dtype=None, ts_library=None):
     """Shared-timer entry point: one full pass TS entrance -> stops; returns the device stop arrays. A seeded
     prepare (fresh inputs) carries the transport seed of its pass, which then replaces ``seed``. vacuum_step and
     vacuum_turn_cap other than the defaults (approximation ts_vacuum_step), a DS step ds (approximation ds_step;
-    None: the chain's 5 mm), ds_long other than 0 (approximation ds_long_step), a material step other than 0.25 mm
-    (approximation ts_material_step) and eloss_dtype "float32" (approximation ts_eloss_dtype; the bench refuses
-    TSDEV_ELOSS_DTYPE) run on a chain built once for them."""
+    None: the chain's 5 mm, or 10 mm on a CPU with the library TS), ds_long other than 0 (approximation
+    ds_long_step), a material step other than 0.25 mm (approximation ts_material_step) and eloss_dtype "float32"
+    (approximation ts_eloss_dtype; the bench refuses TSDEV_ELOSS_DTYPE) run on a chain built once for them.
+    ts_library (approximation ts_transport_library, :func:`ts_library_level`): None (default, platform) draws the TS
+    stage from the library (tslib.library_path, loaded once per process) on a CPU device with the default TS
+    settings, and transports it otherwise."""
     _bench_eloss_env()
     chain, (x, p, t, pdg) = prepared[:2]
+    f32 = os.environ.get("TSDEV_DTYPE", "float64") == "float32"     # a float32 chain samples in float32 at any level
+    ts_default = (vacuum_step, vacuum_turn_cap, material_step) == (_VS, _VT, _MS) and (
+        eloss_dtype in (None, "default") or f32)
+    library = ts_library_level(ts_library, ts_default) == "library"
+    if library and ds is None and _on_cpu():     # approximation ds_step, level platform: the library chain on a CPU
+        ds = w1_cpu_ds_step(_env("TSDEV_DS_GEOM"), _env("TSDEV_DS_OFFLINE_ROOT"))
+        ds = None if ds == dst.DS_STEP_MM else ds
     if (vacuum_step, vacuum_turn_cap, ds, ds_long, material_step, eloss_dtype) not in (
             (_VS, _VT, None, 0.0, _MS, None), (_VS, _VT, None, 0.0, _MS, "default")):
         chain = _bench_resident(vacuum_step, vacuum_turn_cap, ds, ds_long, material_step, eloss_dtype)[1]
     if len(prepared) == 3:
         seed = prepared[2]
-    ts, ds = run_chain(chain, x, p, t, pdg, seed)
+    if library:
+        from . import tslib
+        ts, ds = tslib.run_chain_library(chain, tslib._bench_library(chain.dtype), x, p, t, pdg, seed)
+    else:
+        ts, ds = run_chain(chain, x, p, t, pdg, seed)
     return ts.fate, ds.fate, ds.x, ds.t, ds.foil
 
 
@@ -1182,6 +1225,35 @@ def summarize(ts, ds):
                 ds_pions=int(np.sum((ts_fate == DS) & (np.abs(pdg) == 211))),
                 ds_fates={name: int(np.sum(ds_fate == i)) for i, name in dst.FATES.items()},
                 stops=int(np.sum(ds_fate == 1)), stops_mu_minus=int(np.sum((ds_fate == 1) & (np.asarray(ts.pdg) == 13))))
+
+
+def _cli_ts_stage(a, selection, settings, eloss_dtype, ap):
+    """The CLI's TS stage at its ts_transport_library level, with the reason the record gives: (level, reason)."""
+    ts_default = settings == Settings() and (eloss_dtype == "default" or a.dtype == "float32")
+    try:
+        level = ts_library_level(a.ts_library, ts_default)
+    except ValueError as e:
+        ap.error(str(e))
+    if a.ts_library is not None:
+        how = ("--approx ts_transport_library=" if selection.levels["ts_transport_library"] != "platform"
+               else "--ts-library ")
+        return level, how + a.ts_library
+    return level, "platform: " + ("a CPU device with the default TS settings" if level == "library" else
+                                  "not a CPU device" if ts_default else "TS settings other than the defaults")
+
+
+def summarize_library(ts, ds):
+    """:func:`summarize` of a library TS stage (tslib.LibraryTS: no waits; the donor levels instead)."""
+    ts_fate, ds_fate, pdg = np.asarray(ts.fate), np.asarray(ds.fate), np.asarray(ts.pdg)
+    from . import tslib
+    level = np.asarray(ts.level)
+    return dict(n=int(len(ts_fate)),
+                ts_fates={name: int(np.sum(ts_fate == i)) for i, name in enumerate(tslib.FATES)},
+                ts_levels={str(k): int(np.sum(level == k)) for k in range(4)},
+                ds_entering_muons=int(np.sum((ts_fate == DS) & (np.abs(pdg) == 13))),
+                ds_pions=int(np.sum((ts_fate == DS) & (np.abs(pdg) == 211))),
+                ds_fates={name: int(np.sum(ds_fate == i)) for i, name in dst.FATES.items()},
+                stops=int(np.sum(ds_fate == 1)), stops_mu_minus=int(np.sum((ds_fate == 1) & (pdg == 13))))
 
 
 def main(argv=None):
@@ -1214,11 +1286,15 @@ def main(argv=None):
                     help="approximation ts_eloss_dtype: float32 samples the TS energy loss in float32 inside a "
                          "float64 chain, chain in the chain's dtype (default: TSDEV_ELOSS_DTYPE, else chain)")
     ap.add_argument("--ds", type=float, default=None,
-                    help="approximation ds_step: the DS stage step [mm] (default: transport.Params.ds, 5 mm, in the "
-                         "W1 chain on any device)")
+                    help="approximation ds_step: the DS stage step [mm] (default: 10 mm on a CPU device with the "
+                         "library TS, else transport.Params.ds, 5 mm)")
     ap.add_argument("--ds-long", type=float, default=0.0,
                     help="approximation ds_long_step: DS steps of up to this length [mm] in vacuum far from foils, "
                          "absorbers and exits (default 0: the 5 mm step everywhere, level short)")
+    ap.add_argument("--ts-library", choices=("transport", "library"), default=None,
+                    help="approximation ts_transport_library (--arm fast): the TS stage drawn from the TS library "
+                         "(tslib.library_path: TSLIB_PATH, else the shipped library) or transported; default "
+                         "(platform): the library on a CPU device with the default TS settings, else transported")
     ap.add_argument("--limit", type=int)
     ap.add_argument("--pool", type=int,
                     help="TS lanes in flight (default: TSDEV_POOL, else 2048 on a CPU and all inputs on a GPU)")
@@ -1228,6 +1304,8 @@ def main(argv=None):
     from .approximations import W1
     approximations.add_arguments(ap)
     a = ap.parse_args(argv)
+    from mu2efastsim import devloops
+    devloops.select("W1")       # before the platform check below creates the JAX backend (load_chain repeats it)
     try:
         selection = approximations.from_args(a, W1)
         selection.apply_namespace(a, ap)
@@ -1251,16 +1329,57 @@ def main(argv=None):
     else:
         selection.set_effective("ts_eloss_dtype", "float32", "--eloss-dtype float32" if a.eloss_dtype
                                 else "TSDEV_ELOSS_DTYPE=float32")
+    settings = Settings(step_mm=a.step, vacuum_step_mm=a.vacuum_step, vacuum_turn_cap=a.vacuum_turn_cap,
+                        material_step_mm=a.material_step)
+    library = None
     t0 = time.perf_counter()
-    chain = load_chain(a.gdml, a.field_config, a.offline_root, a.maps, a.ds_geom, a.ds_offline_root or a.offline_root,
-                       a.ds_map, Settings(step_mm=a.step, vacuum_step_mm=a.vacuum_step,
-                                vacuum_turn_cap=a.vacuum_turn_cap, material_step_mm=a.material_step),
-                       ds_prm=_ds_params(a.ds, a.ds_long), pool=a.pool, dtype=a.dtype, eloss_dtype=eloss_dtype)
     ref = load_references(a.reference, a.limit)
+    if a.arm == "fast":
+        level, why = _cli_ts_stage(a, selection, settings, eloss_dtype, ap)
+        if level == "library":
+            from . import tslib
+            ident = tslib.ts_identity(a.gdml, a.field_config, a.offline_root, a.maps, settings)
+            try:
+                path, pin = tslib.library_path(identity=ident)
+                library = tslib.load(path, ident, pin)
+                refused = tslib.domain_refusals(library, ref["x"], ref["p"], ref["pdg"])
+                if refused:
+                    raise tslib.OutOfDomain(tslib.NAME, ", ".join(refused), np.arange(sum(refused.values())))
+            except (LookupError, OSError, ValueError) as e:    # registry, download, mismatch, content, domain
+                if a.ts_library == "library" or selection.levels["ts_transport_library"] == "library":
+                    raise SystemExit(f"tsdevice: the TS library cannot serve this run ({e}); transport the TS with "
+                                     "--approx ts_transport_library=transport")
+                library, level, why = None, "transport", f"platform: no usable TS library ({str(e)[:160]})"
+        selection.set_effective("ts_transport_library", level, why)
+        ds_selected = selection.levels["ds_step"]
+        if library is not None and a.ds is None and _on_cpu():    # approximation ds_step, platform: the library chain
+            a.ds = w1_cpu_ds_step(a.ds_geom, a.ds_offline_root or a.offline_root)
+            why_ds = "platform: the library TS on a CPU device"
+        else:
+            why_ds = f"--ds {a.ds:g}" if a.ds is not None else "platform: the library TS, not on a CPU device"
+        if ds_selected == "platform" and (library is not None or a.ds is not None):
+            step = dst.DS_STEP_MM if a.ds is None else float(a.ds)
+            lvl = {5.0: "fine", 10.0: "coarse"}.get(step)
+            if lvl is not None:
+                selection.set_effective("ds_step", lvl, why_ds)
+    elif a.ts_library == "library":
+        ap.error(f"--arm {a.arm} has no TS stage to draw from the library")
+    chain = load_chain(a.gdml, a.field_config, a.offline_root, a.maps, a.ds_geom, a.ds_offline_root or a.offline_root,
+                       a.ds_map, settings,
+                       ds_prm=_ds_params(a.ds, a.ds_long), pool=a.pool, dtype=a.dtype, eloss_dtype=eloss_dtype)
     load_s = time.perf_counter() - t0
     t0 = time.perf_counter()
     out = dict(id=ref["id"], shard=ref["shard"], pdg_in=ref["pdg"], batch=ref["batch"])
-    if a.arm == "fast":
+    if a.arm == "fast" and library is not None:
+        cap = os.environ.get("TSLIB_WINDOW_CAP")
+        dl = tslib.to_device(library, a.dtype, window_cap=int(cap) if cap else None)
+        ts, ds = tslib.run_chain_library(chain, dl, ref["x"], ref["p"], ref["t"], ref["pdg"], a.seed)
+        meta = summarize_library(ts, ds)
+        meta["ts_library"] = dict(name=tslib.NAME, file=Path(path).name, pinned=pin is not None,
+                                  content_hash=pin or tslib.content_hash(path))
+        out.update({f"ts_{k}": np.asarray(v) for k, v in ts._asdict().items()})
+        pdg_ds = np.asarray(ts.pdg)
+    elif a.arm == "fast":
         ts, ds = run_chain(chain, ref["x"], ref["p"], ref["t"], ref["pdg"], a.seed)
         meta = summarize(ts, ds)
         out.update({f"ts_{k}": np.asarray(v) for k, v in ts._asdict().items() if k != "hist"})
