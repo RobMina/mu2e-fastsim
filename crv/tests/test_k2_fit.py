@@ -329,6 +329,7 @@ def test_gauges_hold_module_sums_and_empty_parameters():
         assert abs(x[i]) < 1e-12 and sig[i] < 1e-6 and held[i]
     assert not held[F.GI["T10.log_reflector"]] and not held[F.GI["EX0.log_atten"]]
     rep = F.report(dict(res, layout=layout), NOM)
+    json.dumps(rep, allow_nan=True, default=float)                   # as the CLI writes it (T1 rows: t1_block nulls)
     assert rep["globals"]["T2.log_threshold"]["held"] and "sigma" in rep["globals"]["EX0.log_atten"]
     assert set(rep["sectors"]) == {"EX", "T1"} and rep["sectors"]["EX"]["yield_mean_e"]["sigma"] > 0
 
@@ -443,6 +444,27 @@ def test_scoring_refuses_a_step_that_collapses_the_information():
     assert np.array_equal(res["x"], np.zeros(n)) and not res["lost_information"] and res["V"].shape[1] == 0
 
 
+def test_scoring_holds_many_parameters_that_lose_their_own_information():
+    """Many parameters whose own information vanishes in one step (the rows of many channels going unlit) are not a
+    collapse: they are held, and scoring goes on."""
+    layout = F.Layout(np.array([7]), np.array([0]))
+    n = layout.n
+    a = np.full(n, 0.1)
+    lose = np.arange(20)
+
+    def evaluator(prob, layout, x, nom, dtype=None, prior=None, info=False):
+        d = x - a
+        H = np.eye(n)
+        if np.any(x):
+            H[lose, lose] = 0.0
+        return (0.5 * d @ d, d, H) if info else (0.5 * d @ d, None, None)
+
+    res = F.scoring(None, layout, np.zeros(n), NOM, V=np.zeros((n, 0)), evaluator=evaluator, log=lambda *_: None)
+    assert res["info_error"] is None
+    assert set(res["lost_information"]) == {layout.names()[i] for i in lose}
+    assert F.held_mask(res["V"], n)[lose].all()
+
+
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
 def test_scoring_holds_a_combination_without_information(dtype):
     """Two parameters that each have information but whose difference has none (scaled 1e3 apart, as response
@@ -454,6 +476,7 @@ def test_scoring_holds_a_combination_without_information(dtype):
     i, j = F.GI["T10.log_atten"], F.GI["T10.log_reflector"]
     J = rng.normal(0, 1.0, (3 * n, n))
     J[:, j] = 1e3 * J[:, i]                         # column j = 1e3 x column i: x_i + 1e3 x_j is all the rows see
+    J = J.astype(dtype).astype(np.float64)          # derivatives rounded to the fit dtype, summed in float64
     A = J.T @ J
     a = rng.normal(0, 0.1, n)
 

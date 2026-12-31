@@ -1014,8 +1014,9 @@ def _unit(n, i):
 
 
 NO_INFO_REL = 1e-12          # information below this fraction of the largest diagonal counts as none
-COLLAPSE_MIN, COLLAPSE_FRAC = 8, 0.1   # a step that takes the information of more free parameters than this away is
-                                       # a collapse (a variance driven to zero), not a parameter losing its own
+COLLAPSE_MIN, COLLAPSE_FRAC = 8, 0.1   # a step that swamps the information of more free parameters than this is a
+                                       # collapse (a variance driven to zero), not parameters losing their own
+SWAMP_REL = 1e-3                       # swamped: below NO_INFO_REL of the largest while keeping this much of its own
 NULL_REL = 1e-10             # free directions with an eigenvalue below this in the unit-diagonal metric: null (the
                              # information is accumulated in float64 for either likelihood dtype)
 
@@ -1031,7 +1032,8 @@ def null_directions(H, V, top=4):
     d = np.sqrt(np.diag(H))
     d = np.where(np.isfinite(d) & (d > 0), d, 1.0)
     Hs = H / np.outer(d, d)
-    Vs = _orth([V[:, j] / d for j in range(V.shape[1])], n)      # V^T dx = 0 <=> (V / d)^T dy = 0
+    cols = [V[:, j] / d for j in range(V.shape[1])]               # V^T dx = 0 <=> (V / d)^T dy = 0
+    Vs = _orth([c / np.linalg.norm(c) for c in cols if np.linalg.norm(c) > 0], n)  # _orth's tolerance: unit vectors
     HV = Hs @ Vs
     A = Hs - Vs @ HV.T - HV @ Vs.T + Vs @ (Vs.T @ HV) @ Vs.T + Vs @ Vs.T    # P Hs P + Vs Vs^T: held -> eigenvalue 1
     w, U = np.linalg.eigh(0.5 * (A + A.T))
@@ -1240,11 +1242,14 @@ def scoring(prob, layout, x0, nom, *, V, dtype="float64", prior=None, max_iter=3
             log(f"# scoring: stopped at iteration {it}: {err}")
             break
         free = ~held_mask(V, layout.n) & ~no_information(H)
+        d0, d1 = np.diag(H), np.diag(H1)
         gone = np.flatnonzero(free & no_information(H1))
+        if np.all(np.isfinite(d1)):                 # parameters that lose their own information (a channel whose rows
+            gone = gone[d1[gone] > SWAMP_REL * d0[gone]]    # go unlit) are held as before; swamped ones are not lost
         if len(gone) > max(COLLAPSE_MIN, COLLAPSE_FRAC * free.sum()):
             # 100 KPP lines: one step took 471 of ~480 free parameters' information (relative to the largest diagonal)
             # away; holding them all then passed as convergence. The step is refused instead
-            top = names[int(np.argmax(np.diag(H1)))] if np.all(np.isfinite(np.diag(H1))) else "non-finite"
+            top = names[int(np.argmax(d1))] if np.all(np.isfinite(d1)) else "non-finite"
             info_error = (f"the step at iteration {it} takes the information of {len(gone)} of {int(free.sum())} free "
                           f"parameters away (largest information there: {top}; a variance driven to zero?): "
                           f"stopped at the last point; {', '.join(names[i] for i in gone[:6])}")
