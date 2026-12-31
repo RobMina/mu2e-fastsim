@@ -76,6 +76,18 @@ def run(a):
     settings.update({k: v for k, v in (("selection", a.selection), ("nearest_k", a.nearest_k),
                                        ("max_entry_distance", a.max_entry_distance), ("far", a.far)) if v is not None})
     g4_far = settings["selection"] == "nearest" and settings["far"] == "g4"
+    if a.window_tiers in ("off", "default"):
+        settings["window_tiers"] = None if a.window_tiers == "off" else "default"
+    elif a.window_tiers:
+        try:
+            tiers = tuple(tuple(float(x) for x in t.split(":")) for t in a.window_tiers.split(","))
+        except ValueError:
+            tiers = ()
+        if not tiers or any(len(t) != 2 for t in tiers):
+            raise SystemExit(f"--window-tiers needs QUERY_FRACTION:WINDOW_FRACTION[,...], not {a.window_tiers!r}")
+        settings["window_tiers"] = tiers
+    if a.feature_float:
+        settings["feature_float"] = a.feature_float
     lib = ec.pack_entrants(library, dtype=np.dtype(a.dtype), **settings)
     resp = response(a.cal1_inputs, a.dtype)
     B = a.batch
@@ -175,6 +187,7 @@ def run(a):
         print(f"{Path(tables).name}: {n_ev} events, {len(ent['face'])} entrants; {time.time() - t0:.0f}s", flush=True)
     summary = dict(library=str(a.library), content_hash=lib_hash, w7_library=lib_hash == ec.W7_LIBRARY_HASH,
                    settings={k: v for k, v in settings.items() if k != "psi_bins"}, dtype=a.dtype, seed=a.seed,
+                   window_tiers_plan=lib.meta.get("window_tiers"),     # the plan the run used (None: full window)
                    digi_response=a.digi_response, batch=B, front_definition=front_def, overflow=overflow, stats=stats,
                    census=census, seconds=time.time() - t0)
     (a.out / "summary.json").write_text(json.dumps(summary, indent=1, default=float) + "\n")
@@ -204,6 +217,11 @@ def main(argv=None):
                    help="donor rule (default W7's: nearest): the cell rule or the Mu2eG4 host's nearest entry point")
     p.add_argument("--nearest-k", type=int, default=None, help="nearest rule (default W7's: 1)")
     p.add_argument("--max-entry-distance", type=float, default=None, help="mm, nearest rule (default W7's: 20)")
+    p.add_argument("--window-tiers", default=None, metavar="F:W,...|default|off",
+                   help="nearest rule, k=1: tiers of (query fraction:window fraction), exact (pack_entrants); "
+                        "default W7_WINDOW_TIERS, off for the full window")
+    p.add_argument("--feature-float", choices=["library"], default=None,
+                   help="entry features in the library dtype (approximation entry_features_float)")
     p.add_argument("--far", default=None, choices=("g4", "cell"),
                    help="nearest rule, no donor within the distance (default W7's: cell): the entrant's own Geant4 "
                         "steps (the Mu2eG4 host's behaviour, validation only) or the cell rule")

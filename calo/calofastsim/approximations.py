@@ -1,6 +1,8 @@
 """W7 (calorimeter): the approximations of the device chain (calofastsim.device_chain, calofastsim.entrant_chain).
 
-One has a level switch: ``digi_response`` (make_chain / make_steps_chain / make_entrant_chain ``digi_response=``).
+Three have a level switch: ``digi_response`` (make_chain / make_steps_chain / make_entrant_chain ``digi_response=``),
+and the nearest rule's ``entry_features_float`` and ``entry_distance`` (entrant_chain.pack_entrants ``feature_float=``
+and ``max_entry_distance=``; the bench entry bench_entrants and w7_arm take them).
 The default shower source is the per-entrant library with the nearest-donor rule (calofastsim.entrant_chain,
 entrant_chain.W7_DEFAULT); the cell rule and the front-only library (device_chain.make_chain) remain available. The device chain has no command line; the
 stock-equivalent input is stock steps through device_chain.make_steps_chain (digis exact, hits bit-exact, clusters
@@ -24,6 +26,25 @@ WORKFLOW = Workflow(
             stock="stock CaloDigiMaker and CaloRecoDigiMaker; the waveform response is the closer model (the table is "
                   "built from it)",
             switch="device_chain.make_chain / make_steps_chain(digi_response=)"),
+        Approximation(
+            "entry_features_float",
+            "nearest rule: the entry features (energy, cosine, position key, azimuth, radius) and the entry "
+            "distances in float64 (default), or in the library dtype (a float32 chain without float64 casts: "
+            "rounding moves the nearest donor only near ties and the cell only near bin edges); in a float64 chain "
+            "both levels are the same",
+            levels=("float64", "library"), default="float64", sets={"library": {"feature_float": "library"}},
+            fidelity="float64", alternative=NONE,
+            stock="the Mu2eG4 host's nearest-donor selection in double precision; float64 is the closer model",
+            switch="entrant_chain.pack_entrants(feature_float=); bench_entrants / w7_arm --feature-float"),
+        Approximation(
+            "entry_distance",
+            "nearest rule: the largest entry distance of a nearest donor, 20 mm (default) or 15 or 10 mm: a shorter "
+            "key window to search; entrants with no donor that near take the cell rule's draw (far=\"cell\")",
+            levels=("mm20", "mm15", "mm10"), default="mm20",
+            sets={"mm15": {"max_entry_distance": 15.0}, "mm10": {"max_entry_distance": 10.0}},
+            fidelity="mm20", alternative=NONE,
+            stock="the 20 mm nearest-donor rule of the per-entrant library (W7's default) is the closer model",
+            switch="entrant_chain.pack_entrants(max_entry_distance=); bench_entrants / w7_arm --max-entry-distance"),
     ),
     fixed={
         "shower_library": "per-entrant library (calofastsim.entrant_chain): each particle's first crossing into a "

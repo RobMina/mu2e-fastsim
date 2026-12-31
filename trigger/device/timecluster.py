@@ -53,6 +53,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from . import mva
+from .indexing import nonzero1
 from .exact import g as _g, m as _m, strict
 from .mpr import _argmax, _d, _f, _stock_sort, poly_atan2
 from .rhelix import _angles_dphi, _div
@@ -194,7 +195,7 @@ def _peaks(hit, cc, s):
     bins_all = jnp.arange(nb + 1, dtype=I32)
     sel = (bins_all >= 1) & (bins_all < nb) & (hist_d >= k["ymin"])
     ncand = jnp.sum(sel).astype(I32)
-    cb = jnp.nonzero(sel, size=NCAND, fill_value=0)[0].astype(I32)
+    cb = nonzero1(sel, NCAND).astype(I32)                # jnp.nonzero(sel, size=NCAND, fill_value=0)[0]
     slot = jnp.arange(NCAND, dtype=I32)
     csel = slot < ncand
     key = jnp.where(csel, -hist[cb].astype(I32), jnp.iinfo(jnp.int32).max)

@@ -435,6 +435,85 @@ def test_coincidence_window_tiers_equal_side_slots(setup):
         np.testing.assert_array_equal(np.asarray(c[name]), np.asarray(a[name]), err_msg=name)
 
 
+def _pulses_in_blocks(blocks):
+    """Pulses per event in blocks (blocks[e]: the hits of each block of event e): a block's pulses on the four bars
+    (both SiPMs), 2 ns apart, 12 PE each; the blocks of an event 100 ns apart, beyond every link of the finder."""
+    ev, bar, sipm, idx, time = [], [], [], [], []
+    for e, sizes in enumerate(blocks):
+        i = 0
+        for b, n in enumerate(sizes):
+            for j in range(n):
+                ev.append(e); bar.append(j % 4); sipm.append((j // 4) % 2); idx.append(i)    # noqa: E702
+                time.append(300. + 100. * b + 2. * j)
+                i += 1
+    n = len(ev) + 1     # one dead entry
+    return dict(mask=np.r_[np.ones(len(ev), bool), False], ev=np.r_[ev, 0], bar=np.r_[bar, 0], sipm=np.r_[sipm, 0],
+                seq=np.zeros(n, int), idx=np.r_[idx, 0], time=np.r_[time, 0.], pe=np.full(n, 12.),
+                reflected=np.zeros(n, bool))
+
+
+# Events 1, 3 and 5 (14, 13 and 16 hits) are wider than any row of the block tiers [[6, 6, 8], [2, 8, 8]]. Their
+# blocks of at most 6 hits fill the 6-hit rows next-fit in block order: [5], [3] (5 + 3 > 6), [6], [3, 3], [2],
+# [5 (event 3), 1 (event 5)]; the 7 and 8 of event 5 take the two 8-hit rows. Events 0 and 4 stay in the
+# [batch, coinc_hits] buffer.
+BLOCKS = [[3], [5, 3, 6], [], [3, 3, 2, 5], [2], [7, 1, 8]]
+
+
+@pytest.mark.parametrize("centred", [False, True])
+def test_coincidence_block_rows_equal_event_rows(setup, monkeypatch, centred):
+    """coinc_rows "blocks": the events above coinc_hits are split into their link-blocks and packed into the window
+    tiers' rows (several blocks, of one event or of two, per row; a block that does not fit a row's remaining slots
+    starts the next row, whole): the clusters, member columns and order of event rows wide enough for every event, and
+    the NumPy finder's clusters. centred: the reduced-precision centring (each block on its first hit) in this
+    process's device float. clusters(report=True) gives the rows each tier's blocks need and the largest block; rows
+    short of that need flag crv_coinc_tier_events, a block wider than the widest tier flags crv_coinc_hits; the option
+    needs window tiers."""
+    monkeypatch.setattr(D.dprec, "SINGLE", centred)
+    _, timing = inputs(events=len(BLOCKS))
+    pulses = _pulses_in_blocks(BLOCKS)
+    caps = lambda **c: capacity(coinc_hits=4, cluster_fields="on", **c)                   # noqa: E731
+    wide = adapter(setup, caps(coinc_tiers=[[3, 18, 8]]))
+    packed = adapter(setup, caps(coinc_tiers=[[6, 6, 8], [2, 8, 8]], coinc_rows="blocks"))
+    assert packed.metadata["coinc_rows"] == "blocks" and "coinc_rows" not in wide.metadata
+    reported = lambda model: (lambda p, t, a: model.clusters(p, t, a, report=True))   # noqa: E731
+    a, ea = run(reported(wide), pulses, timing, wide.assets)
+    b, eb = run(reported(packed), pulses, timing, packed.assets)
+    assert not any(ea.values()) and not any(eb.values()), (ea, eb)
+    a.pop("usage")
+    need = {k: int(np.asarray(v)) for k, v in b.pop("usage").items()
+            if k in ("coinc_max_hits", "coinc_tier_1_events", "coinc_tier_2_events")}
+    assert need == {"coinc_max_hits": 8, "coinc_tier_1_events": 6, "coinc_tier_2_events": 2}, need
+    ka, kb = np.flatnonzero(a["mask"]), np.flatnonzero(b["mask"])
+    assert len(ka) == len(kb) and set(np.asarray(b["ev"])[kb]) >= {1, 3, 5}
+    for name in ("ev", "sectortype", "poscalc", "nhits"):
+        np.testing.assert_array_equal(np.asarray(b[name])[kb], np.asarray(a[name])[ka], err_msg=name)
+    for name in ("pe", "time", "x", "y", "z", "tstart", "tend", "pe_layer", "pe_side"):
+        np.testing.assert_allclose(np.asarray(b[name])[kb], np.asarray(a[name])[ka], rtol=1e-5, atol=1e-5,
+                                   err_msg=name)
+    geometry = CO.sector_geom(setup[0], setup[3])
+    expected = []
+    for ev in range(len(BLOCKS)):
+        selected = pulses["mask"] & (pulses["ev"] == ev)
+        p = {k: v[selected] for k, v in pulses.items() if k not in ("mask", "ev")}
+        expected.extend((ev, c) for c in CO.find_event(p, geometry, setup[1].status, packed.fcfg))
+    expected.sort(key=lambda r: (r[0], r[1]["avgtime"]))
+    order = kb[np.lexsort((np.asarray(b["time"])[kb], np.asarray(b["ev"])[kb]))]
+    assert len(order) == len(expected)
+    for row, (ev, c), r in zip(order, expected, _member_reference(pulses, expected)):
+        assert b["ev"][row] == ev and b["nhits"][row] == r["nhits"]
+        np.testing.assert_allclose([b["pe"][row], b["time"][row], b["tstart"][row], b["tend"][row]],
+                                   [c["pe"], c["avgtime"], r["tstart"], r["tend"]], rtol=1e-5)
+    short = adapter(setup, caps(coinc_tiers=[[5, 6, 8], [2, 8, 8]], coinc_rows="blocks"))
+    out, errors = run(reported(short), pulses, timing, short.assets)
+    assert errors["crv_coinc_tier_events"] and not errors["crv_coinc_hits"]
+    assert int(np.asarray(out["usage"]["coinc_tier_1_events"])) == 6
+    out, errors = run(reported(packed), _pulses_in_blocks([[9, 3]]), inputs(events=1)[1], packed.assets)
+    assert errors["crv_coinc_hits"] and int(np.asarray(out["usage"]["coinc_max_hits"])) == 9
+    for rows, tiers in (("blocks", [[2, 6]]), ("blocks", [[2, 6, 8, 8]]), ("blocks", None), ("rows", [[2, 6, 8]])):
+        with pytest.raises(ValueError, match="coinc_rows"):
+            adapter(setup, capacity(coinc_hits=4, coinc_rows=rows, **({"coinc_tiers": tiers} if tiers else {})))
+
+
 FIELDS = ("tstart", "tend", "nhits", "pe_layer", "pe_side")
 
 

@@ -58,7 +58,8 @@ from .staging import FnalSource  # noqa: F401  (old import path)
 PARAMS = ("shards", "files_per_job", "shard_offset", "max_events", "seed", "wall_minutes", "gen_set", "run_config",
           "chain_flags", "tier1b", "gen_events")
 OPTIONAL = {"gen_set": 0, "run_config": 0, "chain_flags": 0, "tier1b": 0, "gen_events": 0}
-# chain_flags bits -> runchain options (speed only; 1 is bit-identical, 2 statistically equal, V4)
+# chain_flags bits -> runchain options (speed only; 1 is bit-identical, 2 statistically equal, V4; in float64 flag 2
+# also runs every photon substep, while the default two-stage path takes photon_substeps=auto, group4)
 CHAIN_FLAGS = {1: "--prefetch", 2: "--fused-response"}
 METRICS = ("accepted_events", "generated_events", "jobs_ok", "gpu_hours", "est_su", "accepted_per_gpu_hour",
            "accepted_per_est_su", "accepted_per_gpu_hour_chain", "input_wait_s_mean", "campaign_s",

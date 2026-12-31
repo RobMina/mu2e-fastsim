@@ -16,7 +16,7 @@ from functools import partial
 
 import numpy as np
 
-from hepsimkernels.device.rng import poisson_chunks as _poisson_chunks, poisson_parts as _poisson_parts
+from hepsimkernels.device.rng import poisson_chunks as _poisson_chunks, poisson_stable as _poisson_stable
 
 try:
     import jax
@@ -138,28 +138,31 @@ def _uniform(keys):
     return jax.vmap(lambda k: df.draw(random.uniform, k, ()))(keys)
 
 
-# Poisson counts with one key per lane. jax.random.poisson draws a lane with Knuth's algorithm below a mean of 10 and
-# with transformed rejection from 10, and under vmap it runs both algorithms on every lane, each while loop until the
-# slowest lane of the call is done. A lane's draw depends only on its key and mean (a vmapped while loop stops
-# updating a lane at that lane's own end), so POISSON_SPLIT sorts the lanes by mean and runs them in chunks of
-# POISSON_CHUNK lanes, each chunk with only the algorithm(s) its lanes use: the same draws, bit for bit, in less work
-# where the lanes run one after another (CPU). None: on with the CPU backend; True / False force it (read when a
-# kernel is traced: set it before the first call).
+# Poisson counts with one key per lane, from hepsimkernels' backend-stable sampler: jax.random.poisson's algorithms
+# (Knuth's below a mean of 10, transformed rejection from 10) with its keys and float32 uniforms, every decision in
+# float64 and an exact log-factorial for lgamma, so a count is the same on the CPU and on a GPU (jax.random.poisson
+# decides in float32 through lgamma, whose backends differ by up to ~1e5 ulps: about 4 in 1e6 of its counts differ).
+# Under vmap both algorithms run on every lane, each while loop until the slowest lane of the call is done. A lane's
+# draw depends only on its key and mean (a vmapped while loop stops updating a lane at that lane's own end), so
+# POISSON_SPLIT sorts the lanes by mean and runs them in chunks of POISSON_CHUNK lanes, each chunk with only the
+# algorithm(s) its lanes use: the same draws, bit for bit, in less work where the lanes run one after another (CPU).
+# None: on with the CPU backend; True / False force it (read when a kernel is traced: set it before the first call).
 POISSON_SPLIT = None
 POISSON_CHUNK = 2048
 
 
 def _poisson_split_on():
     on = POISSON_SPLIT if POISSON_SPLIT is not None else jax.default_backend() == "cpu"
-    return bool(on) and _poisson_parts() is not None
+    return bool(on)
 
 
 def _poisson(keys, mean):
     if df.DRAW64:
         mean = mean.astype(np.float64)
     if mean.ndim != 1 or mean.shape[0] == 0 or not _poisson_split_on():
-        return jax.vmap(lambda k, m: random.poisson(k, m, dtype=jnp.int64))(keys, mean)
-    return _poisson_chunks(keys, mean, POISSON_CHUNK)
+        flat = keys.reshape((-1,) + keys.shape[mean.ndim:])
+        return _poisson_stable(flat, mean.reshape(-1)).reshape(mean.shape)
+    return _poisson_chunks(keys, mean, POISSON_CHUNK, stable=True)
 
 
 @_jit

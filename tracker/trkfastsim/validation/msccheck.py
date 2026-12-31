@@ -28,7 +28,7 @@ PT_THRESH = np.array([0.5, 1.0, 2.0, 4.0, 8.0])                       # MeV: p t
 SUPPORT_XX0_MIN = 1e-5
 
 
-def _pairs(paths):
+def _pairs(paths, origin=geometry.DETECTOR_ORIGIN_EXTRACTED):
     s = T.read_many(paths, "sgsteps")
     p = T.read_many(paths, "particles", T.KEY + ["key", "pdg", "ismcprim"]).rename(columns={"key": "sp"})
     s = s.merge(p, on=T.KEY + ["sp"], how="inner")
@@ -42,7 +42,7 @@ def _pairs(paths):
     na, nb = np.linalg.norm(pa[a], axis=1), np.linalg.norm(pa[b], axis=1)
     c = np.clip(np.einsum("ij,ij->i", pa[a], pa[b]) / np.maximum(na * nb, 1e-12), -1, 1)
     th = np.arccos(c)
-    x0 = geometry.to_mu2e(s[["x0", "y0", "z0"]].to_numpy(float))
+    x0 = geometry.to_mu2e(s[["x0", "y0", "z0"]].to_numpy(float), origin)
     seg = x0[b] - x0[a]
     L = np.linalg.norm(seg, axis=1)
     return pd.DataFrame({"run": key[a, 0], "subrun": key[a, 1], "event": key[a, 2], "p": 0.5 * (na + nb), "theta": th,
@@ -86,7 +86,7 @@ def run(inputs, outdir, compare=None, gdml=None, **kw):
     gdml = gdml or default_gdml()
     geom = geometry.from_gdml(gdml)
     interior = st.TrackerInterior(gdml, geom)
-    f, g = _pairs(T.expand(inputs)), _pairs(T.expand(compare))
+    f, g = _pairs(T.expand(inputs), geom.origin), _pairs(T.expand(compare), geom.origin)
     for df in (f, g):
         df["xsup"] = _support_xx0(df, interior)
         df["cls"] = np.where(df.xsup >= SUPPORT_XX0_MIN, "support", "straw")
@@ -101,7 +101,7 @@ def run(inputs, outdir, compare=None, gdml=None, **kw):
                   f"  >4MeV {a['share_gt_4MeV']:.4f}/{b['share_gt_4MeV']:.4f}  >8MeV {a['share_gt_8MeV']:.4f}/{b['share_gt_8MeV']:.4f}")
     os.makedirs(outdir, exist_ok=True)
     g["pt"] = g.p * g.theta
-    g["r"] = np.hypot(g.ox - geometry.DETECTOR_ORIGIN_EXTRACTED[0], g.oy - geometry.DETECTOR_ORIGIN_EXTRACTED[1])
+    g["r"] = np.hypot(g.ox - geom.origin[0], g.oy - geom.origin[1])
     g.nlargest(500, "pt")[T.KEY + ["p", "theta", "pt", "L", "plane_a", "plane_b", "r", "oy", "oz", "xsup", "cls"]] \
         .to_csv(os.path.join(outdir, "msccheck_g4_tail.csv"), index=False)
     plots.write_json(outdir, "msccheck.json", out)
