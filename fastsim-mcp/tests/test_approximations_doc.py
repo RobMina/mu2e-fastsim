@@ -57,7 +57,7 @@ def test_describe_one_workflow_with_preset():
                                                      "ts_eloss_dtype", "ds_long_step", "ts_transport_library"}
     assert w1["selected"] == {"ts_transport": "condensed", "ds_step": "coarse", "ts_vacuum_step": "sagitta",
                               "ts_material_step": "coarse", "ts_eloss_dtype": "float32", "ds_long_step": "long",
-                              "ts_transport_library": "transport"}
+                              "ts_transport_library": "platform"}
     assert any("stock_ds_entrance" in n for n in w1["notes"])
     assert set(d["presets"]) == {"default", "fast", "fidelity"}
 

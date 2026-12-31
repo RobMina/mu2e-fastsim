@@ -73,7 +73,8 @@ call size.
     ts, ds = run_chain_library(chain, dl, x, p, t, pdg, seed)   # device: library TS, then tsdevice.transport_ds
 
 The shipped library: :data:`REGISTRY` names it (:data:`SHIPPED`, a release asset of the repository, downloaded into
-the cache :data:`CACHE_ENV` or the library cache on first use, its sha256 and content hash pinned). TSLIB_PATH, when
+the cache :data:`CACHE_ENV`, else MU2EFS_LIBRARY_CACHE, else ~/.cache/mu2efastsim/libraries/tslib, on first use,
+its sha256 and content hash pinned). TSLIB_PATH, when
 set, names another library file instead (development libraries; the run records its content hash either way).
 :func:`library_path` resolves the two. The default level of the W1 chain on a CPU device (platform) and level library
 draw from it: tsdevice.bench_chain and the tsdevice CLI (``--ts-library``), and the library-only bench entry below.
@@ -495,21 +496,36 @@ def save(path, tab, **provenance):
     return LS.save(Path(path), tab, manifest(tab, **provenance))
 
 
-def registry(path=REGISTRY, cache=None):
-    """The TS library registry (file, sha256, content hash and release asset URL per library)."""
-    return Registry.read(path, cache=cache or default_cache(CACHE_ENV, "tslib"))
+def registry(path=None, cache=None):
+    """The TS library registry (file, sha256, content hash, TS identity and release asset URL per library; path None:
+    :data:`REGISTRY`)."""
+    return Registry.read(REGISTRY if path is None else path, cache=cache or default_cache(CACHE_ENV, "tslib"))
 
 
-def library_path(download=True):
+def library_path(download=True, identity=None):
     """The library file of level platform (on a CPU) and level library: TSLIB_PATH when set, else the shipped
     library (:data:`SHIPPED` in :data:`REGISTRY`, fetched into the cache, sha256 checked). Returns (path, the content
-    hash to pin or None for a TSLIB_PATH file)."""
+    hash to pin or None for a TSLIB_PATH file). identity: the run's TS identity (:func:`ts_identity`); a registered
+    library built for another is refused (:class:`LibraryMismatch`) before it is downloaded."""
     own = os.environ.get(SOURCE)
     if own:
         return Path(own), None
     reg = registry()
     key = reg.find(SHIPPED)
+    built = reg.entries[key].get("identity")
+    if identity is not None and built is not None and str(built) != str(identity):
+        raise LibraryMismatch(f"the shipped {NAME} ({key}) is built for another TS geometry, field or TS settings "
+                              f"({built} != {identity})")
     return reg.fetch(key, download=download), reg.entries[key]["content_hash"]
+
+
+def domain_refusals(lib, x, p, pdg):
+    """Rows the library would refuse (:func:`_codes`: species, |p|, entrance plane z), as {axis: count}; empty when it
+    answers every row."""
+    codes = np.asarray(_codes(np, float(lib["z_lo"]), float(lib["z_hi"]), np.asarray(x, float),
+                              np.asarray(p, float), np.asarray(pdg)))
+    names = {1: "species (pdg)", 2: "momentum |p| > 0", 3: "entrance plane z"}
+    return {names[c]: int(np.sum(codes == c)) for c in (1, 2, 3) if np.any(codes == c)}
 
 
 def content_hash(path):
@@ -902,7 +918,8 @@ def bench_chain(prepared, seed=20261107, ts_library=None, ds=None, ds_long=0.0):
     ts_transport_library=library (:data:`LIBRARY`); without it the entry refuses to run, so a run's approximation
     record always says library (tsdevice.bench_chain draws from the library at the default level on a CPU). A seeded
     prepare (fresh inputs) carries the seed of its pass. The DS stage takes the DS approximations as
-    tsdevice.bench_chain does: a DS step ds (ds_step; None: the chain's 5 mm) and ds_long other than 0
+    tsdevice.bench_chain does: a DS step ds (ds_step; None: the chain's 5 mm here, where tsdevice.bench_chain takes
+    the CPU library chain's 10 mm) and ds_long other than 0
     (ds_long_step) run on a chain built once for them. The TS stage approximations (ts_vacuum_step,
     ts_material_step, ts_eloss_dtype) are not keywords here, so the bench refuses a level of them: the library
     replaces the TS stage, and its training settings are part of the identity it was checked against."""

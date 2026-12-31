@@ -128,7 +128,10 @@ def tsdevice_argv(a, reference, out):
     return ["--reference", str(reference), "--gdml", a.gdml, "--field-config", a.field_config,
             "--offline-root", a.offline_root, "--maps", a.maps, "--ds-geom", a.ds_geom,
             "--ds-offline-root", a.ds_offline_root or a.offline_root, "--ds-map", a.ds_map,
-            "--seed", str(TS_SEED), "--dtype", a.dtype, "--out", str(out)] + (
+            "--seed", str(TS_SEED), "--dtype", a.dtype, "--out", str(out),
+            # the TS transported on every platform: design points stay comparable across CPU and GPU (the CPU
+            # default draws the TS stage from the TS library, trained on the Run 1A target's TS entrances)
+            "--approx", "ts_transport_library=transport"] + (
                 ["--pool", str(TS_POOL[a.platform])] if TS_POOL[a.platform] else [])
 
 

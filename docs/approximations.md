@@ -243,7 +243,8 @@ behaviour and any stock-art route outside the chain's levels:
   transport (`beamfastsim.tslib`) on a CPU device when the TS settings are the defaults, and transports it
   elsewhere; `transport` and `library` set either everywhere. The library is built by
   `python -m beamfastsim.tslib build` and pinned to the TS geometry, field maps and TS `Settings` of its training
-  chain (another is refused). The shipped one is a release asset named in `beamfastsim/data/tslib_registry.json`,
+  chain (at the default level the CLI then transports the TS and records why; level `library` refuses). The
+  production-target design points pin `transport`. The shipped one is a release asset named in `beamfastsim/data/tslib_registry.json`,
   downloaded into the cache on first use; `TSLIB_PATH` names another. With the library TS on a CPU, the W1 chain's
   DS stage takes the 10 mm step (`ds_step=platform`). This CPU default (library TS, 10 mm DS step) runs the W1 chain
   about 290x (float32) and 275x (float64) faster than stock Geant4 on one CPU core. Held out against the transported

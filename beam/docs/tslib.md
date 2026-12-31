@@ -14,11 +14,19 @@ levels.
 | registry | `beamfastsim/data/tslib_registry.json`: file, sha256, content hash, URL |
 | donors | 20,000,000: 8 records files of 2,500,000 jittered starts each (frac 0.2), 4 from each of the two development lineage sets, transported by the fast TS in float64 with the default TS `Settings` |
 | build | `p_weight` 2, `p_tail` 1e-4, 16 log-spaced \|p\| bins, NF 4 fine bins, candidate window 1024, stored in float32 |
-| size | 1.27 GB; downloaded into `$MU2EFS_TSLIB_CACHE` (else the library cache, `tslib/`) on first use and checked by sha256 and content hash on every load |
-| identity | the TS GDML, field maps and TS `Settings` (`tslib.ts_identity`); a run with another TS identity is refused |
+| size | 1.27 GB; downloaded on first use into `$MU2EFS_TSLIB_CACHE`, else `$MU2EFS_LIBRARY_CACHE`, else `~/.cache/mu2efastsim/libraries/tslib`, and checked by sha256 and content hash on every load |
+| identity | the TS GDML, field maps and TS `Settings` (`tslib.ts_identity`), also in the registry entry, so a run with another TS identity never downloads it |
 
 `TSLIB_PATH` names another library file (a development library) in place of the shipped one, for the default level
 and for `ts_transport_library=library`. The tsdevice CLI records the library's content hash in its output `meta`.
+
+At the default level, the tsdevice CLI transports the TS instead, and records why, when the library cannot serve the
+run: another TS identity (geometry, field, TS settings), inputs outside its domain (species, |p| > 0, the training
+entrance plane), or no library file (no network, no cache). Level `library` refuses such a run instead. The
+production-target design points (`ptgt_point`, the kit's PTGT tasks) pin the transported TS, so CPU and GPU points
+stay comparable. With the library TS on a CPU, the DS step is 10 mm unless the target has a foil gap below 10 mm
+(`transport.b3_ds_step`). On a CPU the `fast` preset transports the TS (its TS levels are not the library's
+training settings), so the default is the faster CPU configuration.
 
 ## Fidelity
 
