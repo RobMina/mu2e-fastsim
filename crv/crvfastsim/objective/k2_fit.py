@@ -997,6 +997,37 @@ def _unit(n, i):
 
 
 NO_INFO_REL = 1e-12          # information below this fraction of the largest diagonal counts as none
+NULL_REL = 1e-10             # free directions with an eigenvalue below this in the unit-diagonal metric: null
+NULL_EPS = 64                # ... or below this many float eps of the likelihood's dtype (float32 information is
+                             # computed from float32 rows: its null directions carry eigenvalues of ~1e-7)
+
+
+def null_directions(H, V, dtype="float64", top=4):
+    """Free directions (orthogonal to the held ``V``) that ``H`` does not determine: eigen-directions of the
+    information in the unit-diagonal metric (y = sqrt(diag H) x) with an eigenvalue of magnitude below
+    max(``NULL_REL``, ``NULL_EPS`` eps(dtype)) x the largest. Where single parameters have information but a
+    combination has none (100 KPP lines: T1 and T2 attenuation, speed and reflector at sigma ~1e7), inverting it gives
+    steps and variances of rounding noise (negative variances, a line search that fails). Returns (unit vectors in x
+    to hold: steps keep v . dx = 0, [their ``top`` largest loadings as (index, weight)]."""
+    n = len(H)
+    d = np.sqrt(np.diag(H))
+    d = np.where(np.isfinite(d) & (d > 0), d, 1.0)
+    Hs = H / np.outer(d, d)
+    Vs = _orth([V[:, j] / d for j in range(V.shape[1])], n)      # V^T dx = 0 <=> (V / d)^T dy = 0
+    HV = Hs @ Vs
+    A = Hs - Vs @ HV.T - HV @ Vs.T + Vs @ (Vs.T @ HV) @ Vs.T
+    w, U = np.linalg.eigh(0.5 * (A + A.T))
+    cut = max(NULL_REL, NULL_EPS * float(np.finfo(np.dtype(dtype)).eps)) * max(float(w[-1]), 1.0)
+    out, load = [], []
+    # |w| < cut: rounding leaves a null eigenvalue of either sign; a clearly negative one is not "no information"
+    # but an information that is not positive (scoring stops on it). The held directions have eigenvalue 1 in A
+    for k in np.flatnonzero(np.abs(w) < cut):
+        v = U[:, k] * d                                            # u . dy = (d u) . dx
+        v /= np.linalg.norm(v)
+        o = np.argsort(-np.abs(U[:, k]))[:top]
+        out.append(v)
+        load.append([(int(i), round(float(U[i, k]), 3)) for i in o])
+    return out, load
 
 
 def no_information(H):
@@ -1124,7 +1155,8 @@ def scoring(prob, layout, x0, nom, *, V, dtype="float64", prior=None, max_iter=3
     message of a non-finite information or step, or of an information not positive on the free parameters (a
     negative decrement): scoring stops at the last accepted point), V (``V`` plus the unit
     vectors of parameters whose information vanished on the way: :func:`no_information`; they are held from that
-    iteration) and lost_information (their names)."""
+    iteration) and lost_information (their names), null_directions (the largest loadings of the free combinations
+    without information, :func:`null_directions`, held from the iteration they are found)."""
     evaluate_ = evaluate if evaluator is None else evaluator
     x = np.asarray(x0, float).copy()
     f, g, H = evaluate_(prob, layout, x, nom, dtype=dtype, prior=prior, info=True)
@@ -1134,7 +1166,7 @@ def scoring(prob, layout, x0, nom, *, V, dtype="float64", prior=None, max_iter=3
     it = 0
     info_error = None
     names = layout.names()
-    lost = []
+    lost, nulls = [], []
     for it in range(1, max_iter + 1):
         new = np.flatnonzero(no_information(H) & ~held_mask(V, layout.n))
         if len(new):                                # information vanished at this point: hold those parameters too
@@ -1142,6 +1174,13 @@ def scoring(prob, layout, x0, nom, *, V, dtype="float64", prior=None, max_iter=3
             log(f"# scoring: iteration {it}: {len(new)} parameters lost their information and are held: "
                 f"{', '.join(names[i] for i in new[:8])}")
             V = _orth([V[:, j] for j in range(V.shape[1])] + [_unit(layout.n, i) for i in new], layout.n)
+        if np.all(np.isfinite(H)) and np.all(np.isfinite(V)):
+            nv, load = null_directions(H, V, dtype)
+            if nv:                                  # combinations without information: held from this iteration
+                nulls += [[(names[i], w) for i, w in ld] for ld in load]
+                log(f"# scoring: iteration {it}: {len(nv)} free directions without information are held: "
+                    f"{nulls[-len(nv):][:3]}")
+                V = _orth([V[:, j] for j in range(V.shape[1])] + nv, layout.n)
         Pg = g - V @ (V.T @ g)
         C = constrained_inverse(H, V)
         with np.errstate(invalid="ignore", over="ignore"):
@@ -1183,7 +1222,7 @@ def scoring(prob, layout, x0, nom, *, V, dtype="float64", prior=None, max_iter=3
         x, f, g, H = x + t * step, f1, g1, H1
         log(f"# scoring {it}: nll {f:.6f}, decrement {dec:.3g}, step {t:g}")
     return dict(x=x, nll=f, H=H, cov=constrained_inverse(H, V), n_iter=it, decrement=dec, info_error=info_error,
-                V=V, lost_information=lost)
+                V=V, lost_information=lost, null_directions=nulls)
 
 
 def _weakest(H, V, names, k=3, top=5):
@@ -1213,7 +1252,8 @@ def fit_problem_rows(make_problem, layout, x0, nom, *, dtype="float64", prior=No
     linearised parameter moves by more than ``tol_sigma`` of its error. Returns the scoring result of the last pass
     plus ``V`` (held directions), ``t1`` (report), ``n_outer``, ``converged``, ``shifts`` (largest |move| / sigma
     per pass) and ``shift_names`` (the parameter of each finite one), ``untested_linear`` (linearised parameters whose final variance is NaN or negative),
-    ``lost_information`` (parameters held during scoring because their information vanished), ``halvings`` (outer
+    ``lost_information`` (parameters held during scoring because their information vanished), ``null_directions``
+    (free combinations without information, held from the iteration scoring found them), ``halvings`` (outer
     steps halved: a new reference whose exact NLL is above the last accepted reference's is moved half way back to it
     and re-linearised, at most ``OUTER_HALVINGS`` in a fit). The held directions
     start as :func:`gauge_directions` (with the never-seen channels) and the T1 nulls, plus the unit vectors of the
@@ -1231,7 +1271,7 @@ def fit_problem_rows(make_problem, layout, x0, nom, *, dtype="float64", prior=No
         raise ValueError("hold takes global parameter indices")
     fixed = [_unit(layout.n, i) for i in hold]
     V, t1 = None, None
-    shifts, shift_names, lost = [], [], []
+    shifts, shift_names, lost, nulls = [], [], [], []
     res = None
     converged = False
     f_acc, x_acc, halvings = None, None, 0     # the last accepted reference, its exact NLL; steps halved in all
@@ -1267,6 +1307,7 @@ def fit_problem_rows(make_problem, layout, x0, nom, *, dtype="float64", prior=No
         res = scoring(prob, layout, x, nom, V=V, dtype=dtype, prior=prior, max_iter=max_iter, tol=scoring_tol, log=log,
                       evaluator=ev)
         lost += res["lost_information"]
+        nulls += res["null_directions"]
         V = res["V"]                            # parameters whose information vanished stay held from here on
         var = np.diag(res["cov"])[LINEAR]
         # zero: held (spanned by V; rounding may leave it at -1e-16); NaN or negative: no error
@@ -1306,7 +1347,8 @@ def fit_problem_rows(make_problem, layout, x0, nom, *, dtype="float64", prior=No
             f"{', '.join(neg[:8])}")
     vl = np.diag(res["cov"])[LINEAR]
     untested = [names[i] for i in np.arange(layout.n)[LINEAR][(~np.isfinite(vl) | (vl < 0)) & ~held[LINEAR]]]
-    return dict(res, V=V, W=W, negative_variance=neg, untested_linear=untested, lost_information=lost, t1=t1,
+    return dict(res, V=V, W=W, negative_variance=neg, untested_linear=untested, lost_information=lost,
+                null_directions=nulls, t1=t1,
                 n_outer=outer, converged=converged, shifts=shifts, shift_names=shift_names, halvings=halvings,
                 held_fixed=[GLOBALS[i] for i in hold],
                 n_rows=int(len(getattr(prob, "rows", prob).q)),
@@ -1484,7 +1526,7 @@ def report(res, nom, *, label=None):
                shift_names=list(res.get("shift_names", [])), halvings=res.get("halvings"),
                decrement=float(res["decrement"]), globals=glob, sectors=sectors, t1_block=res["t1"],
                negative_variance=list(res.get("negative_variance", [])), reference=res["ref"], nominal=asdict(nom),
-               held_fixed=list(res.get("held_fixed", [])))
+               held_fixed=list(res.get("held_fixed", [])), null_directions=list(res.get("null_directions", [])))
     e, o = x[P:P + layout.nc], x[P + layout.nc:]
     out["channel_spread"] = dict(e=dict(mean=float(e.mean()), rms=float(e.std())) if layout.nc else None,
                                  o=dict(mean=float(o.mean()), rms=float(o.std())) if layout.nc else None)

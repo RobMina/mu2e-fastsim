@@ -396,6 +396,46 @@ def test_scoring_stops_where_the_information_is_not_positive():
     assert np.array_equal(res["x"], np.zeros(n))
 
 
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_scoring_holds_a_combination_without_information(dtype):
+    """Two parameters that each have information but whose difference has none (scaled 1e3 apart, as response
+    parameters of different units are): the combination is held (``null_directions``), the step and the covariance
+    stay finite with no negative variance, and the determined parameters still reach the optimum."""
+    layout = F.Layout(np.array([7]), np.array([0]))
+    n = layout.n
+    rng = np.random.default_rng(5)
+    i, j = F.GI["T10.log_atten"], F.GI["T10.log_reflector"]
+    J = rng.normal(0, 1.0, (3 * n, n))
+    J[:, j] = 1e3 * J[:, i]                         # column j = 1e3 x column i: x_i + 1e3 x_j is all the rows see
+    A = J.T @ J
+    a = rng.normal(0, 0.1, n)
+
+    def evaluator(prob, layout, x, nom, dtype=None, prior=None, info=False):
+        d = x - a
+        f, g = 0.5 * d @ A @ d, A @ d
+        return (f, g, A.copy()) if info else (f, None, None)
+
+    res = F.scoring(None, layout, np.zeros(n), NOM, V=np.zeros((n, 0)), dtype=dtype, evaluator=evaluator,
+                    log=lambda *_: None)
+    assert res["info_error"] is None and len(res["null_directions"]) == 1
+    assert {nm for nm, _ in res["null_directions"][0][:2]} == {"T10.log_atten", "T10.log_reflector"}
+    assert np.all(np.isfinite(res["x"])) and np.all(np.isfinite(res["cov"]))
+    assert np.diag(res["cov"]).min() > -1e-9 * np.diag(res["cov"]).max()
+    others = np.setdiff1d(np.arange(n), [i, j])
+    np.testing.assert_allclose(res["x"][others], a[others], atol=1e-6)
+    np.testing.assert_allclose(res["x"][i] + 1e3 * res["x"][j], a[i] + 1e3 * a[j], atol=1e-6)
+
+
+def test_null_directions_leave_determined_problems_alone():
+    """A well-conditioned information (and its held directions) has no null direction in either precision."""
+    n = 12
+    B = np.random.default_rng(6).normal(0, 1.0, (40, n))
+    H = B.T @ B * np.outer(np.logspace(0, 4, n), np.logspace(0, 4, n)) ** 0.5   # diagonals 1 .. 1e4
+    V = F._orth([F._unit(n, 0)], n)
+    for dt in ("float64", "float32"):
+        assert F.null_directions(H, V, dt)[0] == []
+
+
 def test_t1_degenerate_combination_is_held():
     """T1 rows whose attenuation derivative is one constant c: attenuation and yield are exactly degenerate
     (d atten = 1 with d e = -c leaves every row unchanged). The held direction is that one, and the rest closes."""
