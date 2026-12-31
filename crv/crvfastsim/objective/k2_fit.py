@@ -907,12 +907,12 @@ def _censored_host(kind, dtype, args):
     return np.asarray(out[0], np.float64)[:n], np.asarray(out[1], np.float64)[:n]
 
 
-def detection_information(pr, log_pe_ref, lo, hi, lthr0, dtype=None):
+def detection_information(pr, log_pe_ref, lo, hi, lthr0, dtype=None, ps_min=None):
     """Expected information [n, 6, 6] of the detection-outcome row likelihood (module docstring) in the predictors of
     ``censored_information``, at the effective threshold ``pr["lthr"]`` = thr0 + tau. ``dtype`` None: NumPy float64;
     "float64" / "float32": ``censored_information`` and the miss gradients on the JAX device in that dtype (the
     combination below stays in float64 on the host, but its inputs carry that dtype's precision, so the P(seen) floor
-    is the one ``row_nll`` uses for it).
+    is the one ``row_nll`` uses for it; ``ps_min`` overrides it, e.g. to compare the NumPy path with a float32 one).
 
     The outcome is Bernoulli in P(seen; thr), and a seen pulse has the selected density at the fixed thr0. With
     g = d P(seen) / d predictors, P_m = 1 - P_s, c = g / P_s - g0 / P_s0 and r = P_s / P_s0 (0: at thr0)::
@@ -934,7 +934,8 @@ def detection_information(pr, log_pe_ref, lo, hi, lthr0, dtype=None):
     sub = [b[moved] for b in base] + [ref[moved]]
     lo_, hi_ = lo[moved], hi[moved]
     tiny = np.finfo(np.float64).tiny
-    ps_min = PS_MIN if dtype is None else max(PS_MIN, 64 * float(np.finfo(np.dtype(dtype)).eps))  # as row_nll
+    if ps_min is None:                                                                                 # as row_nll
+        ps_min = PS_MIN if dtype is None else max(PS_MIN, 64 * float(np.finfo(np.dtype(dtype)).eps))
 
     def parts(lt):
         nll, gn = _censored_host(1, dtype, sub + [lt, lo_, hi_])

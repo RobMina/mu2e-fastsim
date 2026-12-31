@@ -256,9 +256,9 @@ def test_detection_information_of_unlit_rows_is_small(tau):
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
 def test_detection_information_on_the_device_matches_numpy(dtype):
     """``detection_information(dtype=...)`` (``censored_information`` and the miss gradients jitted on the JAX device)
-    equals the NumPy float64 one, at the selection threshold and at a moved one (tau: the Bernoulli combination),
-    on rows from far below to far above the threshold, with the threshold moved either way; scalar ``lo``/``hi``/
-    ``lthr0``, one row and no rows give the same shapes; ``InfoAccumulator`` carries the dtype."""
+    equals the NumPy float64 one with the same P(seen) floor, at the selection threshold and at a moved one (tau: the
+    Bernoulli combination, moved either way), on rows from far below to far above the threshold; scalar ``lo``/
+    ``hi``/``lthr0``, one row and no rows give the same shapes; ``InfoAccumulator`` carries the dtype."""
     rng = np.random.default_rng(9)
     lthr0 = np.log(NOM.threshold_pe)
     n = 300
@@ -266,9 +266,10 @@ def test_detection_information_on_the_device_matches_numpy(dtype):
               lsq=np.log(rng.uniform(0.25, 0.6, n)), lst=np.log(rng.uniform(1.0, 2.5, n)), walk=rng.uniform(0.4, 1.0, n))
     lo, hi, l0 = np.full(n, 2.0), np.full(n, 22.0), np.full(n, lthr0)
     atol = 1e-9 if dtype == "float64" else 3e-4
+    floor = max(F.PS_MIN, 64 * float(np.finfo(np.dtype(dtype)).eps))  # the device's P(seen) floor, as row_nll's
     for tau in (0.0, 0.15, -0.15):
         p = dict(pr, lthr=l0 + tau)
-        ref = F.detection_information(p, NOM.log_pe_ref, lo, hi, l0)
+        ref = F.detection_information(p, NOM.log_pe_ref, lo, hi, l0, ps_min=floor)
         got = F.detection_information(p, NOM.log_pe_ref, lo, hi, l0, dtype=dtype)
         assert got.shape == ref.shape and np.all(np.isfinite(got))
         scale = np.sqrt(np.outer(np.diag(ref.sum(0)), np.diag(ref.sum(0)))) / n
