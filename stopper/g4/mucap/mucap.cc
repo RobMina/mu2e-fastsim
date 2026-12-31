@@ -306,7 +306,7 @@ int main(int argc, char** argv) {
     return 2;
   }
   rm->SetUserInitialization(pl);
-  G4EmParameters::Instance()->SetBirks(true);  // edep_q: Birks factors set up at initialisation
+  G4EmParameters::Instance()->SetBirksActive(true);  // edep_q: Birks factors set up at initialisation
   rm->SetUserAction(new Gun);
   rm->SetUserAction(new Stepping);
   rm->SetUserAction(new Stacking);
