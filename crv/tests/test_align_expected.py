@@ -217,6 +217,28 @@ def test_gradients_match_finite_differences(setup, dtype):
     check_jacobian(F, x, rel_step=1e-4 if dtype == np.float64 else None).assert_ok()
 
 
+@pytest.mark.parametrize("dtype", [np.float64, np.float32], ids=["float64", "float32"])
+def test_soft_membership_keeps_the_light_of_plane_crossings(setup, dtype):
+    """boundary="soft" (chords through bars grown by SOFT_PAD widths, a smooth membership over soft_width): lines
+    across a bar's thickness, 6.5 mm from the holes, cross plane faces only, whose blurred edge keeps the light (to
+    the table's slope across it), so the PE is the fractional sum's; a non-positive width is refused."""
+    s = dict(setup)
+    L = s["L"]
+    pick, p, u = _vertical(s)
+    pl = C.plan(L, p, u, margin=10.0, capacity=24)
+    s.update(p=p, u=u, pl=pl, t0=np.full(len(p), 150.0), beta=np.full(len(p), s["beta"][0]))
+    j = np.array([np.flatnonzero(pl.cand[i] == b)[0] for i, b in enumerate(pick)])
+    th, par = B.AlignParams.zeros(L), _params(s)
+    soft = _resp(s, dtype=dtype, boundary="soft")
+    assert soft.pad == AE.SOFT_PAD * soft.soft_width
+    pe = {b: np.asarray(r(th, par)["pe"])[np.arange(len(pick)), j] for b, r in
+          (("soft", soft), ("fractional", _resp(s, dtype=dtype, boundary="fractional")))}
+    assert np.all(pe["fractional"] > 1)
+    np.testing.assert_allclose(pe["soft"], pe["fractional"], rtol=2e-3)
+    with pytest.raises(ValueError):
+        _resp(s, boundary="soft", soft_width=0.0)
+
+
 def test_float32_matches_float64(setup):
     s = setup
     th = s["theta"]

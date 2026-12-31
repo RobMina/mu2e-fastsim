@@ -551,7 +551,7 @@ def evaluate(mp, layout, x, nom, *, dtype="float64", prior=None, info=False, lou
     pairs_line = rk[:, 0] * kc[:, 1] + rk[:, 1] * kc[:, 0]
     nll = float(np.sum(mp.n_seen * log_acc))
     grad = np.zeros(layout.n)
-    acc = F.InfoAccumulator(layout) if info else None
+    acc = F.InfoAccumulator(layout, dtype) if info else None     # the row information on the device in dtype
     C = np.zeros((layout.n, layout.n)) if (info and louis) else None
 
     def rows_at(R, DB, jac):
