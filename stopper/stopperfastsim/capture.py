@@ -10,15 +10,15 @@ This module carries a Geant4 table of what the capture products leave in the cou
    time less the capture time (the pulse offset).
 3. build_library / save / load: per layer of the stack (the bins; the library is applied to the stop population it
    was drawn from, so the depth profile within a layer is averaged as in the application), captures, pulses, and
-   the offsets of the pulsing captures.
+   the offsets and largest windowed deposits of the pulsing captures with their layers.
 4. heldout_test: P(pulse) per bin of a library against held-out Geant4 captures.
-5. apply: capture rows of `pulses` output get a pulse with the library's P(pulse) of their stop's layer and an offset
-   drawn from the library: pulse_delay_ns = t + decay_dt + offset - t_tag (decay_dt is the capture time).
+5. apply: capture rows of `pulses` output get a pulse with the library's P(pulse) of their stop's layer, and the
+   offset and deposit of a pulsing Geant4 capture drawn in that layer: pulse_delay_ns = t + decay_dt + offset - t_tag
+   (decay_dt is the capture time).
 
-Approximations (approximations.py, W11 "capture_products"): P(pulse) per layer only (no dependence on the stop's
-place within the layer beyond the population average); the stack alone in air (no hall, floor or neighbours);
-offsets pooled over layers; raw deposited energy against the rule's threshold (Birks-quenched kept as a
-sensitivity, edep_q)."""
+Approximations (approximations.py, W11 "capture_products_library"): P(pulse) per layer only (no dependence on the
+stop's place within the layer beyond the population average); the stack alone in air (no hall, floor or
+neighbours); raw deposited energy against the rule's threshold by default (Birks-quenched as an option, edep_q)."""
 from __future__ import annotations
 
 import hashlib
@@ -33,28 +33,30 @@ from mu2efastsim import materials
 from . import tag as T
 
 MU_MINUS = 13
+EARLY_NS = 1e-3          # deposits earlier than the capture by more than this (the cascade's) are not counted
 WORLD_PAD_MM = 1000.0
-LIB_VERSION = 1
+LIB_VERSION = 2
 
 
 def stops_in_layers(stops, materials_of_layer):
-    """Tagged mu- stops (charge < 0) whose layer holds one of materials_of_layer (a set of names)."""
-    s = stops[(stops["charge"].to_numpy() < 0) & stops["tagged"].astype(bool).to_numpy()]
-    return s[s["material"].astype(str).isin(materials_of_layer)]
+    """Row positions of the tagged mu- stops (charge < 0) in one of materials_of_layer (a set of names)."""
+    from .chain import _bool
+    keep = (stops["charge"].to_numpy() < 0) & _bool(stops["tagged"]) & stops["material"].astype(str).isin(
+        materials_of_layer).to_numpy()
+    return np.flatnonzero(keep)
 
 
 def draw_gun(stops, n_by_material, rng):
     """Rows of `stops` drawn with replacement, n_by_material {material: n} (tagged mu- stops of each material).
-    Returns DataFrame src_row (row in stops), x, y, z, layer, material."""
+    Returns DataFrame src_row (row position in stops, as chain.sample_stops), x, y, z, layer, material."""
     parts = []
     for m, n in n_by_material.items():
         pool = stops_in_layers(stops, {m})
         if not len(pool):
             raise ValueError(f"no tagged mu- stops in {m}")
-        rows = pool.index.to_numpy()[rng.integers(0, len(pool), int(n))]
-        parts.append(rows)
+        parts.append(pool[rng.integers(0, len(pool), int(n))])
     rows = np.concatenate(parts) if parts else np.zeros(0, int)
-    s = stops.loc[rows]
+    s = stops.iloc[rows]
     return pd.DataFrame({"src_row": rows, "x": s["x"].to_numpy(float), "y": s["y"].to_numpy(float),
                          "z": s["z"].to_numpy(float), "layer": s["layer"].to_numpy(int),
                          "material": s["material"].astype(str).to_numpy()})
@@ -117,14 +119,16 @@ def _first_crossing(t, e, threshold, window):
 
 def capture_pulses(events, deposits, sw, rule, energy="edep"):
     """Per Geant4 capture (kind 1): pulse (a counter of `rule` collects >= threshold within window_ns), offset_ns
-    (pulse time - t_cap), pulse_edep (the largest windowed sum over its counters). energy: "edep" (raw) or
-    "edep_q" (Birks-quenched)."""
+    (pulse time - t_cap), pulse_edep (the largest windowed sum over its counters). Deposits before the capture (the
+    muonic cascade's, at the stop) are not counted. energy: "edep" (raw) or "edep_q" (Birks-quenched)."""
     cap = events[events["kind"].to_numpy() == 1].copy()
     out = cap[["event", "src_row", "layer", "material", "t_cap"]].reset_index(drop=True)
     out["pulse"] = False
     out["offset_ns"] = np.nan
     out["pulse_edep"] = 0.0
     d = deposits[np.isin(deposits["event"].to_numpy(), cap["event"].to_numpy())]
+    t_cap = pd.Series(cap["t_cap"].to_numpy(float), index=cap["event"].to_numpy())
+    d = d[d["t"].to_numpy(float) >= t_cap.reindex(d["event"].to_numpy()).to_numpy() - EARLY_NS]   # cascade X-rays
     if not len(d):
         return out
     is_c, cid, _ = T._counters(sw, rule, pd.DataFrame({"box": d["box"].to_numpy(int), "v_mm": d["y"].to_numpy(float)}),
@@ -148,18 +152,28 @@ def capture_pulses(events, deposits, sw, rule, energy="edep"):
 
 
 def build_library(captures, n_layers, meta=None):
-    """Library dict: per layer, captures and pulses; offsets of the pulsing captures (pooled)."""
+    """Library dict: per layer, captures and pulses; per pulsing capture its layer, offset and pulse_edep."""
     lay = captures["layer"].to_numpy(int)
-    n = np.bincount(lay, minlength=n_layers)[:n_layers]
-    k = np.bincount(lay, weights=captures["pulse"].to_numpy(float), minlength=n_layers)[:n_layers]
-    off = captures.loc[captures["pulse"].to_numpy(bool), "offset_ns"].to_numpy(float)
+    if len(lay) and (lay.min() < 0 or lay.max() >= n_layers):
+        raise ValueError(f"capture layers outside 0..{n_layers - 1}")
+    n = np.bincount(lay, minlength=n_layers)
+    k = np.bincount(lay, weights=captures["pulse"].to_numpy(float), minlength=n_layers)
+    hit = captures["pulse"].to_numpy(bool)
+    off = captures.loc[hit, "offset_ns"].to_numpy(float)
+    if np.any(~np.isfinite(off)) or np.any(off < -EARLY_NS):
+        raise ValueError("pulse offsets must be finite and not before the capture")
+    edep = captures.loc[hit, "pulse_edep"].to_numpy(float) if "pulse_edep" in captures else np.full(len(off), np.nan)
     return dict(version=LIB_VERSION, n_capture=n.astype(np.int64), n_pulse=k.astype(np.int64), offsets_ns=off,
-                meta=dict(meta or {}))
+                offset_layer=lay[hit].astype(np.int64), offset_edep=edep, meta=dict(meta or {}))
 
 
 def save(lib, path):
+    path = os.fspath(path)
+    if not path.endswith(".npz"):
+        raise ValueError(f"{path}: a capture library path ends in .npz")
     np.savez(path, version=lib["version"], n_capture=lib["n_capture"], n_pulse=lib["n_pulse"],
-             offsets_ns=lib["offsets_ns"], meta=json.dumps(lib["meta"]))
+             offsets_ns=lib["offsets_ns"], offset_layer=lib["offset_layer"], offset_edep=lib["offset_edep"],
+             meta=json.dumps(lib["meta"]))
     with open(path, "rb") as fh:
         return hashlib.sha256(fh.read()).hexdigest()
 
@@ -169,7 +183,8 @@ def load(path):
     if int(z["version"]) != LIB_VERSION:
         raise ValueError(f"{path}: library version {int(z['version'])}, this code reads {LIB_VERSION}")
     return dict(version=int(z["version"]), n_capture=z["n_capture"], n_pulse=z["n_pulse"],
-                offsets_ns=z["offsets_ns"], meta=json.loads(str(z["meta"])))
+                offsets_ns=z["offsets_ns"], offset_layer=z["offset_layer"], offset_edep=z["offset_edep"],
+                meta=json.loads(str(z["meta"])))
 
 
 def p_pulse(lib):
@@ -196,28 +211,44 @@ def heldout_test(lib, captures, min_n=20):
 
 def apply(rows, stops, lib, rng, dtype="float64"):
     """Capture rows (charge < 0, e_pdg 0, no pulse) of `pulses` output: pulse drawn with the library's P(pulse) of
-    the stop's layer (stops: the tagged stops the rows' src_row points into), offset drawn from the library's
-    offsets. Adds capture_pulse (bool); other rows are unchanged. Comparisons in dtype (float32 or float64)."""
+    the stop's layer (stops: the tagged stops the rows' src_row points into), offset and pulse_edep drawn among the
+    library's pulsing captures in that layer. Adds capture_pulse (bool); other rows are unchanged. Comparisons in
+    dtype (float32 or float64). Refuses rows that already have capture pulses, and stops whose material at src_row
+    differs from the rows'."""
     dt = np.dtype(dtype)
+    if "capture_pulse" in rows:
+        raise ValueError("these rows already have capture pulses")
+    src = rows["src_row"].to_numpy(np.int64)
+    if len(src) and (src.min() < 0 or src.max() >= len(stops)):
+        raise ValueError("src_row outside the stops")
+    if "material" in rows and len(src) and not np.array_equal(
+            rows["material"].astype(str).to_numpy(), stops["material"].astype(str).to_numpy()[src]):
+        raise ValueError("the stops are not the ones the rows' src_row points into (material differs)")
     out = rows.reset_index(drop=True).copy()
     out["capture_pulse"] = False
     cap = ((out["charge"].to_numpy() < 0) & (out["e_pdg"].to_numpy() == 0) & ~out["pulse"].to_numpy(bool))
     idx = np.flatnonzero(cap)
     if not len(idx):
         return out
-    layer = stops["layer"].to_numpy(int)[out["src_row"].to_numpy(np.int64)[idx]]
+    layer = stops["layer"].to_numpy(int)[src[idx]]
     p = p_pulse(lib)
     if np.any(layer >= len(p)) or np.any(np.isnan(p[np.minimum(layer, len(p) - 1)])):
         bad = sorted(set(layer[(layer >= len(p)) | np.isnan(p[np.minimum(layer, len(p) - 1)])].tolist()))
         raise ValueError(f"capture library has no captures in layers {bad}")
     u = rng.random(len(idx), dtype=dt)
     hit = u < p[layer].astype(dt)
-    off = lib["offsets_ns"]
-    if hit.any() and not len(off):
-        raise ValueError("capture library has pulses but no offsets")
     k = idx[hit]
-    o = off[rng.integers(0, len(off), int(hit.sum()))] if hit.any() else np.zeros(0)
+    o, e = np.zeros(len(k)), np.zeros(len(k))
+    olay = np.asarray(lib["offset_layer"], np.int64)
+    for j in np.unique(layer[hit]):
+        pool = np.flatnonzero(olay == j)
+        if not len(pool):
+            raise ValueError(f"capture library has pulses but no offsets in layer {j}")
+        w = np.flatnonzero(layer[hit] == j)
+        pick = pool[rng.integers(0, len(pool), len(w))]
+        o[w], e[w] = lib["offsets_ns"][pick], lib["offset_edep"][pick]
     out.loc[k, "pulse"] = True
+    out.loc[k, "pulse_edep"] = e
     out.loc[k, "capture_pulse"] = True
     tagged = pd.array(out.loc[k, "tagged"], dtype="boolean").fillna(False).to_numpy(bool)
     t_tag = out.loc[k, "t_tag"].to_numpy(float)

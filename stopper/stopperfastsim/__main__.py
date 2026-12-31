@@ -539,8 +539,10 @@ def cmd_capture_gun(a):
     n = {}
     for item in a.n:
         m, _, k = item.partition("=")
-        if not k or int(k) < 1:
+        if not m or not k.isdigit() or int(k) < 1:
             raise SystemExit(f"--n {item!r}: MATERIAL=N with N >= 1")
+        if m in n:
+            raise SystemExit(f"--n: {m} given twice")
         n[m] = int(k)
     stops = pd.read_parquet(a.stops)
     gun = CP.draw_gun(stops, n, np.random.default_rng([int(a.seed), int(a.task), 29]))
@@ -562,10 +564,16 @@ def cmd_capture_library(a):
     sw = S.StopperWorld(stack)
     n_layers = len(stack.layers)
 
+    scored = np.isin(sw.box_role, np.array(rule.roles, object)).astype(int)
+
     def captures(bases):
         caps, kinds, g4 = [], dict(decay=0, capture=0, other=0), set()
         prods = []
         for b in bases:
+            with open(b + ".geo") as fh:
+                flags = [int(line.split()[8]) for line in fh if line.startswith("box ")]
+            if flags != scored.tolist():
+                raise SystemExit(f"{b}.geo: its scored boxes are not the counters of this stack and tag rule")
             ev, dep, meta = CP.read_g4(b)
             g4.add(meta.get("geant4", "?"))
             for k, v in meta.get("kinds", {}).items():
@@ -574,14 +582,16 @@ def cmd_capture_library(a):
             prods.append(ev[ev["kind"] == 1])
         c = pd.concat(caps, ignore_index=True)
         p = pd.concat(prods, ignore_index=True)
-        mean = {k: float(p[k].mean()) for k in ("n_n", "n_gamma", "n_p", "n_d", "n_t", "n_he3", "n_alpha")} if len(p) else {}
+        cols = ("n_n", "n_gamma", "n_p", "n_d", "n_t", "n_he3", "n_alpha")
+        mean = {k: float(p[k].mean()) for k in cols} if len(p) else {}
         return c, kinds, sorted(g4), mean
 
     train, k_tr, g4_tr, prod_tr = captures(a.runs)
+    rule_d = dict(roles=list(rule.roles), threshold_mev=rule.threshold_mev, window_ns=rule.window_ns,
+                  bar_width_mm=rule.bar_width_mm)
     lib = CP.build_library(train, n_layers, meta=dict(runs=[os.path.abspath(b) for b in a.runs], energy=a.energy,
-                                                       rule=dict(roles=list(rule.roles), threshold_mev=rule.threshold_mev,
-                                                                 window_ns=rule.window_ns, bar_width_mm=rule.bar_width_mm),
-                                                       geant4=g4_tr, plan=os.path.abspath(a.plan), name=a.name))
+                                                       rule=rule_d, geant4=g4_tr, plan=os.path.abspath(a.plan),
+                                                       name=a.name))
     sha = CP.save(lib, a.out)
     summary = dict(library=os.path.abspath(a.out), sha256=sha, energy=a.energy, geant4=g4_tr, kinds_train=k_tr,
                    products_per_capture=prod_tr, n_capture=lib["n_capture"].tolist(), n_pulse=lib["n_pulse"].tolist(),
@@ -614,6 +624,11 @@ def cmd_capture_rescore(a):
     files = sorted(glob.glob(a.pulses))
     if not files:
         raise SystemExit(f"no files match {a.pulses!r}")
+    names = [os.path.basename(f) for f in files]
+    if len(set(names)) != len(names):
+        raise SystemExit("--pulses: two inputs share a file name (outputs keep the input's name)")
+    if os.path.realpath(a.out_dir) in {os.path.realpath(os.path.dirname(f)) for f in files}:
+        raise SystemExit("--out-dir is an input folder: it would overwrite the inputs")
     lib = CP.load(a.library)
     stops = pd.read_parquet(a.stops)
     os.makedirs(a.out_dir, exist_ok=True)

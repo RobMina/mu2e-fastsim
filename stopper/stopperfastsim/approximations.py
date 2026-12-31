@@ -20,8 +20,8 @@ W11 = Workflow(
                              "5 mm; the rest are counted as stopped_air and dropped)",
         "muon_at_rest": "hepsimkernels.mustop as Geant4 11.3.2 (G4MuonDecayChannel; G4MuonMinusCapture with "
                         "G4MuonMinusBoundDecay, G4EmCaptureCascade's K level and G4ElementSelector): no cascade "
-                        "X-rays or Auger electrons, no neutrinos, no nuclear-capture products; nuclear mass A u in "
-                        "the bound-decay rate",
+                        "X-rays or Auger electrons, no neutrinos, no nuclear-capture products (S6's "
+                        "capture_products_library adds their module pulse); nuclear mass A u in the bound-decay rate",
         "stop_time": "the stop time is the generated time plus the flight time to the stage-C plane integrated over "
                      "the world bands, plus the path from the plane to the stop at the muon's speed at the plane (the "
                      "slow last centimetres, under a nanosecond, are not resolved)",
@@ -43,12 +43,12 @@ W11 = Workflow(
                                      "light yield, attenuation along the bar, photo-statistics or electronics, and "
                                      "the counter's time is the muon's arrival at it",
         "capture_products_library": "S6 (capture-rescore): a mu- nuclear capture lights the module with the "
-                                    "probability Geant4 (stopper/g4/mucap, ShieldingM, the stack alone in air, "
-                                    "every capture product transported) gives for captures in the stop's layer, at "
-                                    "the capture time plus an offset drawn from Geant4's pooled offsets; a counter "
-                                    "lights when its raw deposits reach the rule's threshold within the rule's "
-                                    "window (no quenching); no dependence on the stop's place within the layer "
-                                    "beyond the gun's population average, and no pulse from products later than 25 "
+                                    "probability Geant4 (stopper/g4/mucap, ShieldingM, the stack alone in air, every "
+                                    "capture product transported) gives for captures in the stop's layer, at the "
+                                    "capture time plus the offset of a pulsing Geant4 capture drawn in that layer; a "
+                                    "counter lights when its raw deposits reach the rule's threshold within the "
+                                    "rule's window (no quenching); no dependence on the stop's place within the layer"
+                                    " beyond the gun's population average, and no pulse from products later than 25 "
                                     "us",
         "electron_air_to_envelope": "S3b: from the stopper to the tracker envelope the decay electron goes straight "
                                     "through air only, with the fluctuated electron loss of trkfastsim "

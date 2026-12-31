@@ -8,9 +8,10 @@
 // primaries: one line per event: pdg x y z ux uy uz T_MeV (here mu-, T = 0: the muon stops where it starts).
 // Per event, BASE_events.csv: event, kind (0 bound decay: an anti_nu_e among the at-rest products of the muon or of
 //   the muonic atom it becomes; 1 nuclear capture; 2 neither, e.g. the muon left the world), t_cap (global time of
-//   the capture or decay products [ns]: the latest at-rest product, as cascade X-rays and Auger electrons come at the
-//   stop), the start point, the residual nucleus (Z, A; 0 if none), and the numbers of n, gamma, p, d, t, He3, alpha
-//   made at rest. After a bound decay every further track is killed (W11 transports the decay electron itself).
+//   the capture or decay [ns]: its nu_mu or anti_nu_e, else the latest at-rest product, as cascade X-rays and Auger
+//   electrons come at the stop), the start point, the residual nucleus (Z, A; 0 if none), and the numbers of n,
+//   gamma (cascade X-rays included), p, d, t, He3, alpha made at rest. After a bound decay every further track is
+//   killed (W11 transports the decay electron itself).
 // Per energy deposit in a SCORE box (capture events only, global time < tmax_ns), BASE_deposits.csv: event, box,
 //   y (the step midpoint's y [mm]: the bar coordinate), t (pre-step global time [ns]), edep [MeV], edep_q (Birks-
 //   quenched, G4EmSaturation), pdg of the depositing track.
@@ -28,6 +29,7 @@
 #include <vector>
 
 #include "G4Box.hh"
+#include "G4EmParameters.hh"
 #include "G4EmSaturation.hh"
 #include "G4Event.hh"
 #include "G4IonTable.hh"
@@ -177,7 +179,8 @@ class Stepping : public G4UserSteppingAction {
     const G4StepPoint* pre = step->GetPreStepPoint();
     const G4StepPoint* post = step->GetPostStepPoint();
     // the muon, or the muonic atom it becomes where the physics list has G4MuonicAtomDecay
-    const bool host = t->GetParentID() == 0 || t->GetDefinition()->GetParticleName().find("Muonic") != std::string::npos;
+    const bool host =
+        t->GetParentID() == 0 || t->GetDefinition()->GetParticleName().find("Muonic") != std::string::npos;
     if (host) {
       const auto* sec = step->GetSecondaryInCurrentStep();
       const G4VProcess* p = post->GetProcessDefinedStep();
@@ -186,11 +189,13 @@ class Stepping : public G4UserSteppingAction {
       if (atRest && ev.kind == 2) {
         gRec->at_rest[p->GetProcessName()]++;
         bool antiNue = false;
+        double tNu = -1;  // the capture's nu_mu or the decay's anti_nu_e: made at the capture or decay time
         for (const G4Track* s : *sec) {
           const int pdg = s->GetDefinition()->GetPDGEncoding();
           if (pdg == -12) antiNue = true;
           const double ts = s->GetGlobalTime() / ns;
-          if (ts > ev.t_cap) ev.t_cap = ts;  // the latest: cascade X-rays and Auger electrons come at the stop
+          if ((pdg == 14 || pdg == -12) && tNu < 0) tNu = ts;
+          if (ts > ev.t_cap) ev.t_cap = ts;  // fallback: the latest (cascade X-rays and Augers come at the stop)
           if (pdg == 2112) ev.nn++;
           else if (pdg == 22) ev.ng++;
           else if (pdg == 2212) ev.np++;
@@ -208,6 +213,7 @@ class Stepping : public G4UserSteppingAction {
         // a muonic atom made at rest is not the end: its own decay or capture sets the kind
         bool atom = false;
         for (const G4Track* s : *sec) atom |= s->GetDefinition()->GetParticleName().find("Muonic") != std::string::npos;
+        if (!atom && tNu >= 0) ev.t_cap = tNu;
         if (atom) ev.t_cap = -1, ev.nn = ev.ng = ev.np = ev.nd = ev.nt = ev.nh = ev.na = 0, ev.Z = ev.A = 0;
         else ev.kind = antiNue ? 0 : 1;
       }
@@ -300,6 +306,7 @@ int main(int argc, char** argv) {
     return 2;
   }
   rm->SetUserInitialization(pl);
+  G4EmParameters::Instance()->SetBirks(true);  // edep_q: Birks factors set up at initialisation
   rm->SetUserAction(new Gun);
   rm->SetUserAction(new Stepping);
   rm->SetUserAction(new Stacking);

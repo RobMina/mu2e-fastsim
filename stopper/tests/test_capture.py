@@ -65,6 +65,16 @@ def test_primaries_are_the_stops_in_the_stack_frame():
     assert (s.locate(gun[["x", "y", "z"]].to_numpy()) >= 0).all()
 
 
+def test_gun_rows_are_positions_whatever_the_index():
+    s = _module()
+    st = _stops(s)
+    shuffled = st.set_index(np.arange(len(st))[::-1] + 1000)
+    a = CP.draw_gun(st, {"G4_Al": 20}, np.random.default_rng(4))
+    b = CP.draw_gun(shuffled, {"G4_Al": 20}, np.random.default_rng(4))
+    assert a["src_row"].tolist() == b["src_row"].tolist() and a["src_row"].max() < len(st)
+    np.testing.assert_allclose(b[["x", "y", "z"]].to_numpy(), st.iloc[b["src_row"]][["x", "y", "z"]].to_numpy())
+
+
 def test_gun_needs_stops_of_each_material():
     s = _module()
     with pytest.raises(ValueError, match="no tagged mu- stops in G4_Fe"):
@@ -83,27 +93,29 @@ def test_first_crossing_is_a_sliding_window():
 def _g4(stack):
     """Fake g4mucap output: event 0 a capture with 0.6 + 0.6 MeV in one bar within 20 ns (pulse at 3 ns after the
     capture), event 1 a capture with 0.6 MeV in each of two neighbouring bars (no pulse), event 2 a decay (its
-    deposits are ignored), event 3 a capture with 0.6 MeV twice 50 ns apart (no pulse)."""
+    deposits are ignored), event 3 a capture with 0.6 MeV twice 50 ns apart (no pulse), event 4 a capture with 2 MeV
+    at the stop, before the capture (the cascade's: not counted), and 0.3 MeV after it (no pulse)."""
     sw = S.StopperWorld(stack)
     b1 = int(np.flatnonzero(sw.box_role == "bar1")[0])
     ab = int(np.flatnonzero(sw.box_role == "absorber")[0])
     lay = sw.box_layer
-    ev = pd.DataFrame({"event": [0, 1, 2, 3], "kind": [1, 1, 0, 1], "t_cap": [500.0, 100.0, 50.0, 10.0],
-                       "src_row": [7, 8, 9, 10], "layer": [lay[ab], lay[ab], lay[ab], lay[b1]],
-                       "material": ["G4_Al", "G4_Al", "G4_Al", "G4_POLYSTYRENE"]})
-    dep = pd.DataFrame({"event": [0, 0, 1, 1, 2, 2, 3, 3], "box": [b1, b1, b1, b1, b1, b1, b1, b1],
-                        "y": [10.0, 20.0, 10.0, 60.0, 10.0, 20.0, 10.0, 12.0],
-                        "t": [503.0, 510.0, 101.0, 102.0, 51.0, 52.0, 11.0, 61.0],
-                        "edep": [0.6, 0.6, 0.6, 0.6, 5.0, 5.0, 0.6, 0.6],
-                        "edep_q": [0.4, 0.4, 0.6, 0.6, 5.0, 5.0, 0.6, 0.6], "pdg": 2212})
+    ev = pd.DataFrame({"event": [0, 1, 2, 3, 4], "kind": [1, 1, 0, 1, 1], "t_cap": [500.0, 100.0, 50.0, 10.0, 800.0],
+                       "src_row": [7, 8, 9, 10, 11], "layer": [lay[ab], lay[ab], lay[ab], lay[b1], lay[ab]],
+                       "material": ["G4_Al", "G4_Al", "G4_Al", "G4_POLYSTYRENE", "G4_Al"]})
+    dep = pd.DataFrame({"event": [0, 0, 1, 1, 2, 2, 3, 3, 4, 4], "box": b1,
+                        "y": [10.0, 20.0, 10.0, 60.0, 10.0, 20.0, 10.0, 12.0, 10.0, 10.0],
+                        "t": [503.0, 510.0, 101.0, 102.0, 51.0, 52.0, 11.0, 61.0, 0.1, 801.0],
+                        "edep": [0.6, 0.6, 0.6, 0.6, 5.0, 5.0, 0.6, 0.6, 2.0, 0.3],
+                        "edep_q": [0.4, 0.4, 0.6, 0.6, 5.0, 5.0, 0.6, 0.6, 2.0, 0.3], "pdg": 2212})
     return sw, ev, dep
 
 
 def test_capture_pulses_per_counter_in_the_window():
     sw, ev, dep = _g4(_module())
     c = CP.capture_pulses(ev, dep, sw, RULE).set_index("event")
-    assert sorted(c.index) == [0, 1, 3]
-    assert c["pulse"].to_dict() == {0: True, 1: False, 3: False}
+    assert sorted(c.index) == [0, 1, 3, 4]
+    assert c["pulse"].to_dict() == {0: True, 1: False, 3: False, 4: False}
+    assert c.loc[4, "pulse_edep"] == pytest.approx(0.3)
     assert c.loc[0, "offset_ns"] == pytest.approx(3.0) and np.isnan(c.loc[1, "offset_ns"])
     assert c.loc[0, "pulse_edep"] == pytest.approx(1.2) and c.loc[1, "pulse_edep"] == pytest.approx(0.6)
     q = CP.capture_pulses(ev, dep, sw, RULE, energy="edep_q").set_index("event")
@@ -116,15 +128,21 @@ def test_library_counts_save_load_and_heldout(tmp_path):
     n_layers = len(sw.stack.layers)
     lib = CP.build_library(c, n_layers, meta=dict(note="toy"))
     ab = int(ev.loc[0, "layer"])
-    assert lib["n_capture"][ab] == 2 and lib["n_pulse"][ab] == 1 and lib["n_capture"].sum() == 3
+    assert lib["n_capture"][ab] == 3 and lib["n_pulse"][ab] == 1 and lib["n_capture"].sum() == 4
     np.testing.assert_allclose(lib["offsets_ns"], [3.0])
+    assert lib["offset_layer"].tolist() == [ab] and lib["offset_edep"] == pytest.approx([1.2])
+    with pytest.raises(ValueError, match="ends in .npz"):
+        CP.save(lib, tmp_path / "lib")
+    with pytest.raises(ValueError, match="not before the capture"):
+        CP.build_library(c.assign(offset_ns=np.where(c["pulse"], -5.0, np.nan)), n_layers)
     sha = CP.save(lib, tmp_path / "lib.npz")
     back = CP.load(tmp_path / "lib.npz")
     assert len(sha) == 64 and back["meta"] == {"note": "toy"}
     np.testing.assert_array_equal(back["n_pulse"], lib["n_pulse"])
     p = CP.p_pulse(back)
-    assert p[ab] == pytest.approx(0.5) and np.isnan(p[_layer(sw.stack, "sheet")])
-    big = pd.DataFrame({"layer": ab, "pulse": np.r_[np.ones(50, bool), np.zeros(50, bool)], "offset_ns": 1.0})
+    assert p[ab] == pytest.approx(1 / 3) and np.isnan(p[_layer(sw.stack, "sheet")])
+    big = pd.DataFrame({"layer": ab, "pulse": np.r_[np.ones(50, bool), np.zeros(50, bool)], "offset_ns": 1.0,
+                        "pulse_edep": 1.5})
     same = CP.heldout_test(CP.build_library(big, n_layers), big)
     assert same["ndf"] == 1 and same["rows"][0]["z"] == 0.0
     other = big.assign(pulse=np.r_[np.ones(90, bool), np.zeros(10, bool)])
@@ -142,16 +160,23 @@ def _rows(stops, n=4000, seed=5):
     t = rng.uniform(0, 10, n)
     dt = rng.exponential(870.0, n)
     t_tag = t + rng.uniform(0, 1, n)
-    return pd.DataFrame({"src_row": src, "charge": charge, "e_pdg": np.where(cap, 0, 11), "pulse": pulse,
+    return pd.DataFrame({"src_row": src, "material": stops["material"].to_numpy()[src], "charge": charge,
+                         "e_pdg": np.where(cap, 0, 11), "pulse": pulse, "pulse_edep": np.where(pulse, 2.0, 0.0),
                          "t": t, "decay_dt": dt, "tagged": True, "t_tag": t_tag,
                          "pulse_delay_ns": np.where(pulse, t + dt - t_tag, np.nan)})
 
 
-def _lib(stack, p_al, offsets=(2.0, 4.0)):
+def _lib(stack, p_al):
+    """P(pulse) p_al in Al layers, 0.1 in the others; offsets 2 or 4 ns (deposit 1.5 MeV) in Al layers, 7 ns (deposit
+    3 MeV) in the others."""
     n = len(stack.layers)
     nc = np.full(n, 1000)
-    k = np.where([l.material == "G4_Al" for l in stack.layers], int(1000 * p_al), 100)
-    return dict(version=CP.LIB_VERSION, n_capture=nc, n_pulse=k, offsets_ns=np.array(offsets, float), meta={})
+    al = np.array([l.material == "G4_Al" for l in stack.layers])
+    k = np.where(al, int(1000 * p_al), 100)
+    lay = np.concatenate([[j, j] if al[j] else [j] for j in range(n)])
+    off = np.concatenate([[2.0, 4.0] if al[j] else [7.0] for j in range(n)])
+    return dict(version=CP.LIB_VERSION, n_capture=nc, n_pulse=k, offsets_ns=off, offset_layer=lay,
+                offset_edep=np.where(al[lay], 1.5, 3.0), meta={})
 
 
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
@@ -169,8 +194,9 @@ def test_apply_adds_capture_pulses_only_to_captures(dtype):
     frac = out.loc[cap & ~al, "capture_pulse"].mean()                 # P = 0.1 in the bars
     assert abs(frac - 0.1) < 4 * np.sqrt(0.1 * 0.9 / (cap & ~al).sum())
     k = out["capture_pulse"].to_numpy()
-    off = out.loc[k, "pulse_delay_ns"] - (out.loc[k, "t"] + out.loc[k, "decay_dt"] - out.loc[k, "t_tag"])
-    assert set(np.round(off, 9)) <= {2.0, 4.0}
+    off = (out["pulse_delay_ns"] - (out["t"] + out["decay_dt"] - out["t_tag"])).round(9)
+    assert set(off[k & cap & al]) == {2.0, 4.0} and set(off[k & cap & ~al]) == {7.0}   # offsets drawn per layer
+    assert set(out.loc[k & al, "pulse_edep"]) == {1.5} and set(out.loc[k & ~al, "pulse_edep"]) == {3.0}
     assert out.loc[k, "pulse"].all()
 
 
@@ -184,6 +210,20 @@ def test_apply_float32_and_float64_agree_in_distribution():
     n = len(rows)
     a, b = f["float64"].mean(), f["float32"].mean()
     assert abs(a - b) < 2 * np.sqrt(a * (1 - a) / n + b * (1 - b) / n) * 2.5
+
+
+def test_apply_refuses_rescored_rows_and_other_stops():
+    s = _module()
+    st = _stops(s)
+    rows = _rows(st)
+    once = CP.apply(rows, st, _lib(s, 0.5), np.random.default_rng(1))
+    with pytest.raises(ValueError, match="already have capture pulses"):
+        CP.apply(once, st, _lib(s, 0.5), np.random.default_rng(1))
+    other = st.iloc[::-1].reset_index(drop=True)
+    with pytest.raises(ValueError, match="material differs"):
+        CP.apply(rows, other, _lib(s, 0.5), np.random.default_rng(1))
+    with pytest.raises(ValueError, match="outside the stops"):
+        CP.apply(rows, st.iloc[:5], _lib(s, 0.5), np.random.default_rng(1))
 
 
 def test_apply_refuses_a_library_without_the_stops_layer():
