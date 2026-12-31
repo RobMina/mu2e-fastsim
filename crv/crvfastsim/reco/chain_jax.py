@@ -135,7 +135,8 @@ def run(W, G, status, n_chunks=8, rounds=3, batch=65536, L=12, coinc_cfg=C.Finde
     capacities (crvfastsim.capacity): fixed refit shapes and coincidence hit buffers, and both pulse fits with bounded
     scans (the peak scans stop at the longest waveform, the rounds once no waveform found a pulse: the same pulses).
     add_pulses: callable(events) -> extra pulses (ev, bar, sipm, pe, time, seq) merged before the coincidence finder
-    (reco.background: out-of-time light deposits the MC does not simulate)."""
+    (reco.background: out-of-time light deposits the MC does not simulate). It is called once, for all events, and its
+    pulses are split by chunk, so the draws (and the clusters) do not depend on n_chunks."""
     timers = timers if timers is not None else {}
     if not len(W['ev']):
         timers.update(events=0, waveforms=0, wall_s=0.0)
@@ -148,6 +149,10 @@ def run(W, G, status, n_chunks=8, rounds=3, batch=65536, L=12, coinc_cfg=C.Finde
     edges = np.r_[edges, len(W["ev"])]
     chunks = [np.arange(edges[i], edges[i + 1]) for i in range(n_chunks) if edges[i + 1] > edges[i]]
     pul, coin, outs, kept, pulses = {}, {}, [], {}, {}
+    if add_pulses is not None:   # one draw for the whole run: the same random stream for any chunking or backend
+        t0 = _time.perf_counter()
+        B_all = add_pulses(ue)
+        timers["pulse_collect_s"] = timers.get("pulse_collect_s", 0.0) + _time.perf_counter() - t0
     # the reflected-pulse flags are carried only where ignoreReflectedPulses uses them (the v13_41_00 model's pulse
     # tables keep their columns)
     want_refl = bool(getattr(coinc_cfg, "ignore_reflected_pulses", False))
@@ -180,7 +185,8 @@ def run(W, G, status, n_chunks=8, rounds=3, batch=65536, L=12, coinc_cfg=C.Finde
             bar, sipm = W["bar"][wrow], W["sipm"][wrow]
             if add_pulses is not None:
                 from .background import merge_pulses
-                B = add_pulses(np.unique(W["ev"][chunks[k - 1]]))
+                inchunk = np.isin(B_all["ev"], np.unique(W["ev"][chunks[k - 1]]))
+                B = {key: col[inchunk] for key, col in B_all.items()}
                 ev, idx, bar, sipm, tm, pe, seq, _, *rf = merge_pulses(ev, idx, bar, sipm, tm, pe, seq, B, carry=rf)
                 rf = rf[0] if rf else None
                 timers["background_pulses"] = timers.get("background_pulses", 0) + len(B["ev"])

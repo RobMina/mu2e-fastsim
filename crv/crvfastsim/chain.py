@@ -324,6 +324,35 @@ def background_sampler(cfg, rng):
     return lambda events: cfg.background.sample(events, cfg.window, rng, rate_scale=cfg.background_scale)
 
 
+def _reco_platform():
+    """Platform of the device new JAX arrays land on: jax.default_device when set (a Device or a platform name), else
+    the default backend; None without JAX."""
+    try:
+        import jax
+    except ImportError:
+        return None
+    dev = getattr(jax.config, "jax_default_device", None)
+    if dev is not None:
+        return dev if isinstance(dev, str) else getattr(dev, "platform", None) or jax.default_backend()
+    return jax.default_backend()
+
+
+def reco_chunks(n_events, backend=None):
+    """Event chunks of the JAX reco pipeline (reco.chain_jax.run): on an accelerator one chunk per ~1000 events, at
+    most 8, so the host collects one chunk's pulses while the device fits the next; on the CPU backend one chunk. There
+    the host and the "device" are the same core, so the pipeline overlaps nothing, and every chunk pads its pulse fit
+    and each coincidence tier to a fixed batch (on CPU at most coinc_jax.CPU_GROUPS_PER_CALL groups per call), so
+    more chunks only add partly empty launches. The clusters do not depend on the chunking (test_chain_chunk_invariance_exact_outputs_and_
+    member_links; reco.chain_jax.run draws the background once per run). backend: the platform the reco runs on (when
+    None, the jax.default_device in force, e.g. runchain's reco on the CPU of an accelerator host, else the JAX default
+    backend; without JAX the accelerator count, which the NumPy reco path does not use)."""
+    if backend is None:
+        backend = _reco_platform()
+    if backend == "cpu":
+        return 1
+    return max(1, min(8, n_events // 1000))
+
+
 def clusters(W, cond, geom, counters_cfg, cfg, timers=None, detail=False, rng=None, caps=None):
     """Reco waveforms -> pulses -> coincidence clusters. JAX: reco.chain_jax.run (pipelined pulses + coincidences);
     numpy: reco.pulsefit.reconstruct then reco.coinc.find_event per event (the validated references; no JAX needed).
@@ -340,7 +369,7 @@ def clusters(W, cond, geom, counters_cfg, cfg, timers=None, detail=False, rng=No
     rcfg = pulsefit.check_mc_waveform(rcfg, _waveform_cfg(cfg).single_pe_file)   # the digis are this chain's MC
     if cfg.jax:
         from .reco import chain_jax
-        return chain_jax.run(W, G, cond.status, n_chunks=max(1, min(8, len(np.unique(W["ev"])) // 1000)),
+        return chain_jax.run(W, G, cond.status, n_chunks=reco_chunks(len(np.unique(W["ev"]))),
                              rounds=cfg.rounds, L=12, timers=timers, keep_pulses=detail, with_pos=detail, coinc_cfg=fcfg, pulse_cfg=rcfg,
                              add_pulses=background_sampler(cfg, rng if rng is not None else np.random.default_rng()),
                              **({"device_refit": True} if cfg.device_refit else {}),
