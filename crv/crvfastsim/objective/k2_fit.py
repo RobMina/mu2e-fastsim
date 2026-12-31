@@ -842,9 +842,59 @@ def _scatter(gl, prob, layout, rows):
     return out
 
 
-def detection_information(pr, log_pe_ref, lo, hi, lthr0):
+_INFO_FNS = {}
+
+
+def _info_fns(dtype):
+    """Jitted (``censored_information``, ``censored_nll`` of a miss with its closed-form gradient) of
+    ``hepsimlib.likelihood.censored`` in ``dtype``: the information on the device."""
+    if dtype in _INFO_FNS:
+        return _INFO_FNS[dtype]
+    import jax
+    import jax.numpy as jnp
+    from hepsimlib.likelihood.censored import CrossingPrediction, Selection, censored_information, censored_nll
+
+    def info(mq, mt, lsq, lst, walk, ref, lthr, lo, hi):
+        return censored_information(CrossingPrediction(mq, mt, lsq, lst, walk, ref), Selection(lthr, lo, hi))
+
+    def miss(mq, mt, lsq, lst, walk, ref, lthr, lo, hi):
+        return censored_nll(CrossingPrediction(mq, mt, lsq, lst, walk, ref), Selection(lthr, lo, hi),
+                            jnp.zeros(mq.shape, bool), grad=True)
+
+    _INFO_FNS[dtype] = (jax.jit(info), jax.jit(miss))
+    return _INFO_FNS[dtype]
+
+
+def _censored_host(kind, dtype, args):
+    """``censored_information`` (kind 0) or the miss NLL and gradient (kind 1) of the row arrays ``args`` (mq, mt,
+    lsq, lst, walk, ref, lthr, lo, hi): NumPy float64 (``dtype`` None), else on the device in ``dtype`` (padded to a
+    power of two: few jit shapes), returned as float64 host arrays."""
+    from hepsimlib.likelihood.censored import CrossingPrediction, Selection, censored_information, censored_nll
+    n = len(args[0])
+    if dtype is None:
+        pred, sel = CrossingPrediction(*args[:6]), Selection(*args[6:])
+        return censored_information(pred, sel) if kind == 0 else censored_nll(pred, sel, np.zeros(n, bool), grad=True)
+    import jax
+    import jax.numpy as jnp
+    dt = jnp.dtype(dtype)
+    if dt == jnp.float64 and not jax.config.jax_enable_x64:
+        raise ValueError("float64 needs jax_enable_x64")
+    nb = max(256, 1 << (n - 1).bit_length()) if n else 0
+    if nb == 0:
+        return np.zeros((0, 6, 6)) if kind == 0 else (np.zeros(0), np.zeros((0, 5)))
+    pad = [jnp.asarray(np.concatenate([a, np.repeat(a[-1:], nb - n)]) if nb > n else a, dt)
+           for a in (np.asarray(a, np.float64) for a in args)]
+    out = _info_fns(str(dt))[kind](*pad)
+    if kind == 0:
+        return np.asarray(out, np.float64)[:n]
+    return np.asarray(out[0], np.float64)[:n], np.asarray(out[1], np.float64)[:n]
+
+
+def detection_information(pr, log_pe_ref, lo, hi, lthr0, dtype=None):
     """Expected information [n, 6, 6] of the detection-outcome row likelihood (module docstring) in the predictors of
-    ``censored_information``, at the effective threshold ``pr["lthr"]`` = thr0 + tau.
+    ``censored_information``, at the effective threshold ``pr["lthr"]`` = thr0 + tau. ``dtype`` None: NumPy float64;
+    "float64" / "float32": ``censored_information`` and the miss gradients on the JAX device in that dtype (the
+    combination below stays in float64 on the host).
 
     The outcome is Bernoulli in P(seen; thr), and a seen pulse has the selected density at the fixed thr0. With
     g = d P(seen) / d predictors, P_m = 1 - P_s, c = g / P_s - g0 / P_s0 and r = P_s / P_s0 (0: at thr0)::
@@ -854,12 +904,12 @@ def detection_information(pr, log_pe_ref, lo, hi, lthr0):
     in the first five predictors, I_seen(thr0) the selected part of ``censored_information`` at thr0. The threshold
     row and column are the Bernoulli's at thr: ``censored_information`` at thr. At tau = 0 this is
     ``censored_information``."""
-    from hepsimlib.likelihood.censored import CrossingPrediction, Selection, censored_information, censored_nll
     lthr = np.asarray(pr["lthr"], np.float64)
     n = len(lthr)
     ref = np.full(n, log_pe_ref)
     base = [np.asarray(pr[k], np.float64) for k in ("mu_q", "mu_t", "lsq", "lst", "walk")]
-    I = censored_information(CrossingPrediction(*base, ref), Selection(lthr, lo, hi))
+    lo, hi = np.broadcast_to(np.asarray(lo, np.float64), (n,)), np.broadcast_to(np.asarray(hi, np.float64), (n,))
+    I = _censored_host(0, dtype, base + [ref, lthr, lo, hi]).copy()
     moved = np.flatnonzero(lthr != np.asarray(lthr0, np.float64))
     if not len(moved):
         return I
@@ -868,14 +918,12 @@ def detection_information(pr, log_pe_ref, lo, hi, lthr0):
     tiny = np.finfo(np.float64).tiny
 
     def parts(lt):
-        pred = CrossingPrediction(*sub)
-        sel = Selection(lt, lo_, hi_)
-        nll, gn = censored_nll(pred, sel, np.zeros(len(lt), bool), grad=True)
+        nll, gn = _censored_host(1, dtype, sub + [lt, lo_, hi_])
         pm = np.clip(np.exp(-nll), tiny, 1.0)
         g = np.where(np.isfinite(gn), pm[:, None] * gn, 0.0)             # d P(seen) / d predictors
         return pm, g
 
-    I0 = censored_information(CrossingPrediction(*sub), Selection(np.asarray(lthr0, np.float64)[moved], lo_, hi_))
+    I0 = _censored_host(0, dtype, sub + [np.asarray(lthr0, np.float64)[moved], lo_, hi_])
     pm0, g0 = parts(np.asarray(lthr0, np.float64)[moved])
     pm1, g1 = parts(lthr[moved])
     ps0r, ps1r = 1 - pm0, 1 - pm1
@@ -899,15 +947,16 @@ class InfoAccumulator:
     """Expected information of rows, chained to the parameters: per module the dense local block, per channel the
     couplings to its (e, o) (``dense`` assembles the full matrix)."""
 
-    def __init__(self, layout):
+    def __init__(self, layout, dtype=None):
         self.layout = layout
+        self.dtype = dtype                    # detection_information's: None NumPy, else on the device in dtype
         self.Hm = np.zeros((len(K.TOP_MODULES), NG_LOC, NG_LOC))
         self.Hgb = np.zeros((layout.nc, NG_LOC, 2))
         self.Hbb = np.zeros((layout.nc, 2, 2))
         self.mod_of = np.full(layout.nc, -1, np.int64)
 
     def add(self, pr, lo, hi, mod, ci, nom, lthr0, w=None):
-        I = detection_information(pr, nom.log_pe_ref, lo, hi, lthr0)
+        I = detection_information(pr, nom.log_pe_ref, lo, hi, lthr0, dtype=self.dtype)
         J = pr["J"]
         live = np.ones(len(I), bool) if w is None else np.asarray(w) != 0   # a zero weight contributes nothing
         bad_i = live & ~np.all(np.isfinite(I), axis=(1, 2))
@@ -965,10 +1014,10 @@ def add_prior(prior, x, nll, grad, H):
 def evaluate(prob, layout, x, nom, *, dtype="float64", prior=None, info=False, chunk=INFO_CHUNK):
     """(NLL, gradient [n], expected information [n, n] or None) at ``x``: the rows (float64 sums of the per-row
     likelihood in ``dtype``) plus the prior. The information is the censored model's (``censored_information``)
-    chained to the parameters (``detection_information``)."""
+    chained to the parameters (``detection_information``, on the device in ``dtype``)."""
     nll = 0.0
     grad = np.zeros(layout.n)
-    acc = InfoAccumulator(layout) if info else None
+    acc = InfoAccumulator(layout, dtype) if info else None
     nrow = len(prob.q)
     for r0 in range(0, max(nrow, 1), chunk):
         rows = slice(r0, min(nrow, r0 + chunk))

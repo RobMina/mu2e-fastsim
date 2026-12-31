@@ -230,6 +230,27 @@ def test_detection_information_of_unlit_rows_is_small(tau):
 
 
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_detection_information_on_the_device_matches_numpy(dtype):
+    """``detection_information(dtype=...)`` (``censored_information`` and the miss gradients jitted on the JAX device)
+    equals the NumPy float64 one, at the selection threshold and at a moved one (tau: the Bernoulli combination),
+    on rows from far below to far above the threshold; ``InfoAccumulator`` carries the dtype."""
+    rng = np.random.default_rng(9)
+    lthr0 = np.log(NOM.threshold_pe)
+    n = 300
+    pr = dict(mu_q=lthr0 + rng.uniform(-6.0, 4.0, n), mu_t=rng.uniform(5.0, 20.0, n),
+              lsq=np.log(rng.uniform(0.25, 0.6, n)), lst=np.log(rng.uniform(1.0, 2.5, n)), walk=rng.uniform(0.4, 1.0, n))
+    lo, hi, l0 = np.full(n, 2.0), np.full(n, 22.0), np.full(n, lthr0)
+    for tau in (0.0, 0.15):
+        p = dict(pr, lthr=l0 + tau)
+        ref = F.detection_information(p, NOM.log_pe_ref, lo, hi, l0)
+        got = F.detection_information(p, NOM.log_pe_ref, lo, hi, l0, dtype=dtype)
+        assert got.shape == ref.shape and np.all(np.isfinite(got))
+        scale = np.sqrt(np.outer(np.diag(ref.sum(0)), np.diag(ref.sum(0)))) / n
+        np.testing.assert_allclose(got / scale, ref / scale, atol=1e-9 if dtype == "float64" else 3e-4)
+    assert F.InfoAccumulator(F.Layout(np.arange(3), np.zeros(3, np.int64)), dtype).dtype == dtype
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
 def test_seen_row_far_below_threshold_is_bounded(dtype):
     """A seen pulse on a row the moved chord leaves unlit (P(seen) rounds to zero at thr0 and thr): its NLL stays the
     plain density (it once gained log(tiny) = -708 there, which the marginal fit followed to thresholds of -5)."""
