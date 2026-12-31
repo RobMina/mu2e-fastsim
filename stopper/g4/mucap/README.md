@@ -6,7 +6,7 @@ or nuclear capture; after a capture every product is transported (tracks killed 
 and every energy deposit in the counter boxes is written with its time and the bar coordinate.
 
 1. `python -m stopperfastsim capture-gun --plan P --name STACK --stops TAGGED.parquet --n G4_Al=N1 --n G4_POLYSTYRENE=N2 --seed S --task K --out-base BASE`
-2. `run_g4.sbatch WORK stopper/g4/mucap G4_SIF BASE SEED` (builds `g4mucap` in WORK/build on first use)
+2. `run_g4.sbatch WORK stopper/g4/mucap G4_SIF BASE SEED` (builds `g4mucap` in WORK/build incrementally on every call; writes BASE.src, the source hash `capture-library` checks)
 3. `python -m stopperfastsim capture-library --plan P --name STACK --runs BASE... --held BASE... --out lib.npz --summary lib.json`
 4. `python -m stopperfastsim capture-rescore --pulses 'PULSES*.parquet' --stops TAGGED.parquet --library lib.npz --out-dir OUT --summary OUT.json`
 

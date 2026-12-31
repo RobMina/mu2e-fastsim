@@ -10,7 +10,8 @@
 //   the muonic atom it becomes; 1 nuclear capture; 2 neither, e.g. the muon left the world), t_cap (global time of
 //   the capture or decay [ns]: its nu_mu or anti_nu_e, else the latest at-rest product, as cascade X-rays and Auger
 //   electrons come at the stop), the start point, the residual nucleus (Z, A; 0 if none), and the numbers of n,
-//   gamma (cascade X-rays included), p, d, t, He3, alpha made at rest. After a bound decay every further track is
+//   gamma (cascade X-rays included, except those of a G4MuonicAtom host, whose counts restart at its own decay or
+//   capture; ShieldingM makes none), p, d, t, He3, alpha made at rest. After a bound decay every further track is
 //   killed (W11 transports the decay electron itself).
 // Per energy deposit in a SCORE box (capture events only, global time < tmax_ns), BASE_deposits.csv: event, box,
 //   y (the step midpoint's y [mm]: the bar coordinate), t (pre-step global time [ns]), edep [MeV], edep_q (Birks-

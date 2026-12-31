@@ -531,6 +531,13 @@ def _placed_stack(a):
     return stack, _tag_rule(a, e["spec"])
 
 
+def _positive_int(text):
+    v = int(text)
+    if v < 1:
+        raise argparse.ArgumentTypeError(f"{text}: must be >= 1")
+    return v
+
+
 def cmd_capture_gun(a):
     """mu- at rest at tagged stops for stopper/g4/mucap (capture.write_g4_inputs)."""
     import pandas as pd
@@ -564,16 +571,16 @@ def cmd_capture_library(a):
     sw = S.StopperWorld(stack)
     n_layers = len(stack.layers)
 
-    scored = np.isin(sw.box_role, np.array(rule.roles, object)).astype(int)
+    geo = CP.geometry_text(stack, rule)
+    try:
+        physics, tmax_ns, src = CP.check_runs(list(a.runs), list(a.held or []), geo)
+    except ValueError as err:
+        raise SystemExit(str(err))
 
     def captures(bases):
         caps, kinds, g4 = [], dict(decay=0, capture=0, other=0), set()
         prods = []
         for b in bases:
-            with open(b + ".geo") as fh:
-                flags = [int(line.split()[8]) for line in fh if line.startswith("box ")]
-            if flags != scored.tolist():
-                raise SystemExit(f"{b}.geo: its scored boxes are not the counters of this stack and tag rule")
             ev, dep, meta = CP.read_g4(b)
             g4.add(meta.get("geant4", "?"))
             for k, v in meta.get("kinds", {}).items():
@@ -591,9 +598,11 @@ def cmd_capture_library(a):
                   bar_width_mm=rule.bar_width_mm)
     lib = CP.build_library(train, n_layers, meta=dict(runs=[os.path.abspath(b) for b in a.runs], energy=a.energy,
                                                        rule=rule_d, geant4=g4_tr, plan=os.path.abspath(a.plan),
-                                                       name=a.name))
+                                                       name=a.name, physics=physics, tmax_ns=tmax_ns, g4mucap_src=src,
+                                                       layer_materials=[l.material for l in stack.layers]))
     sha = CP.save(lib, a.out)
-    summary = dict(library=os.path.abspath(a.out), sha256=sha, energy=a.energy, geant4=g4_tr, kinds_train=k_tr,
+    summary = dict(library=os.path.abspath(a.out), sha256=sha, energy=a.energy, geant4=g4_tr, physics=physics,
+                   tmax_ns=tmax_ns, g4mucap_src=src, kinds_train=k_tr,
                    products_per_capture=prod_tr, n_capture=lib["n_capture"].tolist(), n_pulse=lib["n_pulse"].tolist(),
                    p_pulse=[None if np.isnan(x) else float(x) for x in CP.p_pulse(lib)],
                    layers=[dict(layer=j, material=l.material, role=l.role) for j, l in enumerate(stack.layers)],
@@ -605,9 +614,12 @@ def cmd_capture_library(a):
         t = CP.heldout_test(lib, held, min_n=a.min_n)
         n = max(t["ndf"], 1)
         zmax = float(stats.norm.ppf(1 - 0.05 / (2 * n)))
-        t.update(kinds_held=k_ho, chi2_p=float(stats.chi2.sf(t["chi2"], t["ndf"])) if t["ndf"] else None,
-                 max_abs_z=max((abs(r["z"]) for r in t["rows"]), default=0.0), multi_test_z=zmax,
-                 all_within_2sigma=all(abs(r["z"]) <= 2 for r in t["rows"]))
+        mz = max((abs(r["z"]) for r in t["rows"]), default=None)
+        cp = float(stats.chi2.sf(t["chi2"], t["ndf"])) if t["ndf"] else None
+        # passed: chi2 p > 0.01 and no |z| above the multiple-test threshold; None when no layer was testable
+        t.update(kinds_held=k_ho, chi2_p=cp, max_abs_z=mz, multi_test_z=zmax,
+                 all_within_2sigma=all(abs(r["z"]) <= 2 for r in t["rows"]) if t["ndf"] else None,
+                 passed=bool(mz <= zmax and cp > 0.01) if t["ndf"] else None)
         summary["heldout"] = t
     if a.captures_out:
         train.to_parquet(a.captures_out)
@@ -620,6 +632,7 @@ def cmd_capture_rescore(a):
     """Capture pulses added to `pulses` outputs (capture.apply): one output per input, same name, in --out-dir."""
     import glob
     import pandas as pd
+    import zlib
     from . import capture as CP
     files = sorted(glob.glob(a.pulses))
     if not files:
@@ -633,9 +646,10 @@ def cmd_capture_rescore(a):
     stops = pd.read_parquet(a.stops)
     os.makedirs(a.out_dir, exist_ok=True)
     counts = dict(rows=0, captures=0, capture_pulses=0, pulses_before=0, pulses_after=0)
-    for k, f in enumerate(files):
+    for f in files:
         rows = pd.read_parquet(f)
-        out = CP.apply(rows, stops, lib, np.random.default_rng([int(a.seed), k, 23]), dtype=a.dtype)
+        key = zlib.crc32(os.path.basename(f).encode())          # per-file stream, independent of the glob's other files
+        out = CP.apply(rows, stops, lib, np.random.default_rng([int(a.seed), key, 23]), dtype=a.dtype)
         counts["rows"] += len(out)
         counts["captures"] += int(((out["charge"] < 0) & (out["e_pdg"] == 0)).sum())
         counts["capture_pulses"] += int(out["capture_pulse"].sum())
@@ -778,7 +792,7 @@ def main(argv=None):
     cl.add_argument("--runs", nargs="+", required=True, help="g4mucap output bases (with their capture-gun files)")
     cl.add_argument("--held", nargs="*", default=[], help="held-out g4mucap output bases")
     cl.add_argument("--energy", choices=("edep", "edep_q"), default="edep", help="raw or Birks-quenched deposits")
-    cl.add_argument("--min-n", type=int, default=20, help="held-out test: least captures per layer in both")
+    cl.add_argument("--min-n", type=_positive_int, default=20, help="held-out test: least captures per layer in both")
     cl.add_argument("--captures-out", help="also write the training captures (parquet)")
     cl.add_argument("--out", required=True, help="library (npz)")
     cl.add_argument("--summary", required=True, help="JSON summary")

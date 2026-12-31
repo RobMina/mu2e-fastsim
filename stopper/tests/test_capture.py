@@ -1,6 +1,7 @@
 """W11 capture response (stopperfastsim.capture): Geant4 inputs in the stack frame, the windowed counter pulse per
 capture, the library and its held-out test, and the capture pulses added to `pulses` rows."""
 import json
+import os
 
 import numpy as np
 import pandas as pd
@@ -81,18 +82,19 @@ def test_gun_needs_stops_of_each_material():
         CP.draw_gun(_stops(s), {"G4_Fe": 5}, np.random.default_rng(1))
 
 
-def test_first_crossing_is_a_sliding_window():
+def test_first_crossing_is_the_threshold_crossing_in_a_sliding_window():
     t = np.array([0.0, 5.0, 30.0, 45.0])
-    assert CP._first_crossing(t, np.array([0.6, 0.6, 0.1, 0.1]), 1.0, 20.0) == (0.0, pytest.approx(1.2))
+    assert CP._first_crossing(t, np.array([0.6, 0.6, 0.1, 0.1]), 1.0, 20.0) == (5.0, pytest.approx(1.2))
     tp, s = CP._first_crossing(t, np.array([0.6, 0.1, 0.6, 0.6]), 1.0, 20.0)
-    assert tp == 30.0 and s == pytest.approx(1.2)
+    assert tp == 45.0 and s == pytest.approx(1.2)
+    assert CP._first_crossing(np.array([3.0]), np.array([1.5]), 1.0, 20.0) == (3.0, pytest.approx(1.5))
     tp, s = CP._first_crossing(t, np.array([0.6, 0.1, 0.6, 0.1]), 1.0, 20.0)
     assert np.isnan(tp) and s == pytest.approx(0.7)
 
 
 def _g4(stack):
-    """Fake g4mucap output: event 0 a capture with 0.6 + 0.6 MeV in one bar within 20 ns (pulse at 3 ns after the
-    capture), event 1 a capture with 0.6 MeV in each of two neighbouring bars (no pulse), event 2 a decay (its
+    """Fake g4mucap output: event 0 a capture with 0.6 + 0.6 MeV in one bar within 20 ns (the counter reaches the
+    threshold 10 ns after the capture), event 1 a capture with 0.6 MeV in each of two neighbouring bars (no pulse), event 2 a decay (its
     deposits are ignored), event 3 a capture with 0.6 MeV twice 50 ns apart (no pulse), event 4 a capture with 2 MeV
     at the stop, before the capture (the cascade's: not counted), and 0.3 MeV after it (no pulse)."""
     sw = S.StopperWorld(stack)
@@ -116,7 +118,7 @@ def test_capture_pulses_per_counter_in_the_window():
     assert sorted(c.index) == [0, 1, 3, 4]
     assert c["pulse"].to_dict() == {0: True, 1: False, 3: False, 4: False}
     assert c.loc[4, "pulse_edep"] == pytest.approx(0.3)
-    assert c.loc[0, "offset_ns"] == pytest.approx(3.0) and np.isnan(c.loc[1, "offset_ns"])
+    assert c.loc[0, "offset_ns"] == pytest.approx(10.0) and np.isnan(c.loc[1, "offset_ns"])
     assert c.loc[0, "pulse_edep"] == pytest.approx(1.2) and c.loc[1, "pulse_edep"] == pytest.approx(0.6)
     q = CP.capture_pulses(ev, dep, sw, RULE, energy="edep_q").set_index("event")
     assert not q.loc[0, "pulse"]                       # quenched: 0.8 MeV
@@ -129,7 +131,7 @@ def test_library_counts_save_load_and_heldout(tmp_path):
     lib = CP.build_library(c, n_layers, meta=dict(note="toy"))
     ab = int(ev.loc[0, "layer"])
     assert lib["n_capture"][ab] == 3 and lib["n_pulse"][ab] == 1 and lib["n_capture"].sum() == 4
-    np.testing.assert_allclose(lib["offsets_ns"], [3.0])
+    np.testing.assert_allclose(lib["offsets_ns"], [10.0])
     assert lib["offset_layer"].tolist() == [ab] and lib["offset_edep"] == pytest.approx([1.2])
     with pytest.raises(ValueError, match="ends in .npz"):
         CP.save(lib, tmp_path / "lib")
@@ -149,6 +151,8 @@ def test_library_counts_save_load_and_heldout(tmp_path):
     diff = CP.heldout_test(CP.build_library(big, n_layers), other)
     assert diff["rows"][0]["z"] < -5
     assert CP.heldout_test(CP.build_library(big, n_layers), other.iloc[:10], min_n=20)["ndf"] == 0
+    with pytest.raises(ValueError, match="min_n"):
+        CP.heldout_test(CP.build_library(big, n_layers), big, min_n=0)
 
 
 def _rows(stops, n=4000, seed=5):
@@ -253,3 +257,64 @@ def test_read_g4_joins_the_gun_and_checks_the_event_count(tmp_path):
     pd.read_csv(base + "_events.csv").iloc[:2].to_csv(base + "_events.csv", index=False)
     with pytest.raises(ValueError, match="3 gun rows but 2"):
         CP.read_g4(base)
+
+
+def test_apply_refuses_a_library_of_other_layers():
+    s = _module()
+    st = _stops(s)
+    lib = _lib(s, 0.5)
+    lib["meta"] = dict(layer_materials=[l.material for l in s.layers])
+    CP.apply(_rows(st), st, lib, np.random.default_rng(1))                 # matching layers: fine
+    lib["meta"] = dict(layer_materials=["G4_POLYSTYRENE" if l.material == "G4_Al" else "G4_Al" for l in s.layers])
+    with pytest.raises(ValueError, match="not the stops' layers"):
+        CP.apply(_rows(st), st, lib, np.random.default_rng(1))
+    lib["meta"] = dict(layer_materials=[l.material for l in s.layers][:2])   # library shorter than the stack
+    with pytest.raises(ValueError, match="not the stops' layers"):
+        CP.apply(_rows(st), st, lib, np.random.default_rng(1))
+
+
+def test_apply_untagged_capture_pulse_has_no_delay():
+    s = _module()
+    st = _stops(s)
+    rows = _rows(st).assign(tagged=False)
+    out = CP.apply(rows, st, _lib(s, 1.0), np.random.default_rng(3))
+    k = out["capture_pulse"].to_numpy()
+    assert k.any() and out.loc[k, "pulse_delay_ns"].isna().all()
+
+
+def _run(base, stack, gun_seed=1, task=1, g4_seed=7, physics="ShieldingM", tmax=25000.0, src="abc"):
+    gun = CP.draw_gun(_stops(stack), {"G4_Al": 2}, np.random.default_rng(1))
+    CP.write_g4_inputs(stack, RULE, gun, base)
+    json.dump(dict(seed=gun_seed, task=task), open(base + "_gun.json", "w"))
+    json.dump(dict(config=dict(physics=physics, tmax_ns=tmax, seed=g4_seed)), open(base + ".json", "w"))
+    open(base + ".src", "w").write(src + "\n")
+
+
+def test_check_runs_refuses_runs_that_cannot_be_pooled(tmp_path):
+    s = _module()
+    geo = CP.geometry_text(s, RULE)
+    a, b = str(tmp_path / "a"), str(tmp_path / "b")
+    _run(a, s)
+    _run(b, s, task=2, g4_seed=8)
+    assert CP.check_runs([a], [b], geo) == ("ShieldingM", 25000.0, "abc")
+    with pytest.raises(ValueError, match="given twice"):
+        CP.check_runs([a, b], [a], geo)
+    _run(b, s)                                                            # same seeds as a
+    with pytest.raises(ValueError, match="identical events"):
+        CP.check_runs([a], [b], geo)
+    for kw in (dict(physics="FTFP_BERT"), dict(tmax=1000.0), dict(src="def")):
+        _run(b, s, task=2, g4_seed=8, **kw)
+        with pytest.raises(ValueError, match="differ"):
+            CP.check_runs([a], [b], geo)
+    _run(b, s, task=2, g4_seed=8)
+    os.remove(b + ".src")                                                  # unhashed run (stale-binary risk)
+    with pytest.raises(ValueError, match="source hash"):
+        CP.check_runs([a], [b], geo)
+    _run(b, s, task=2, g4_seed=8)
+    json.dump(dict(config=dict(seed=8)), open(b + ".json", "w"))          # no physics / tmax_ns recorded
+    with pytest.raises(ValueError, match="no Geant4 physics"):
+        CP.check_runs([a], [b], geo)
+    _run(b, s, task=2, g4_seed=8)
+    open(b + ".geo", "a").write("birks G4_Al 0.1\n")
+    with pytest.raises(ValueError, match="not the geometry"):
+        CP.check_runs([a], [b], geo)
