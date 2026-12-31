@@ -531,6 +531,13 @@ def _placed_stack(a):
     return stack, _tag_rule(a, e["spec"])
 
 
+def _positive_int(text):
+    v = int(text)
+    if v < 1:
+        raise argparse.ArgumentTypeError(f"{text}: must be >= 1")
+    return v
+
+
 def cmd_capture_gun(a):
     """mu- at rest at tagged stops for stopper/g4/mucap (capture.write_g4_inputs)."""
     import pandas as pd
@@ -785,7 +792,7 @@ def main(argv=None):
     cl.add_argument("--runs", nargs="+", required=True, help="g4mucap output bases (with their capture-gun files)")
     cl.add_argument("--held", nargs="*", default=[], help="held-out g4mucap output bases")
     cl.add_argument("--energy", choices=("edep", "edep_q"), default="edep", help="raw or Birks-quenched deposits")
-    cl.add_argument("--min-n", type=int, default=20, help="held-out test: least captures per layer in both")
+    cl.add_argument("--min-n", type=_positive_int, default=20, help="held-out test: least captures per layer in both")
     cl.add_argument("--captures-out", help="also write the training captures (parquet)")
     cl.add_argument("--out", required=True, help="library (npz)")
     cl.add_argument("--summary", required=True, help="JSON summary")

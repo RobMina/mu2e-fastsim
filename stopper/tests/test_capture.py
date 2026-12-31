@@ -1,6 +1,7 @@
 """W11 capture response (stopperfastsim.capture): Geant4 inputs in the stack frame, the windowed counter pulse per
 capture, the library and its held-out test, and the capture pulses added to `pulses` rows."""
 import json
+import os
 
 import numpy as np
 import pandas as pd
@@ -267,6 +268,9 @@ def test_apply_refuses_a_library_of_other_layers():
     lib["meta"] = dict(layer_materials=["G4_POLYSTYRENE" if l.material == "G4_Al" else "G4_Al" for l in s.layers])
     with pytest.raises(ValueError, match="not the stops' layers"):
         CP.apply(_rows(st), st, lib, np.random.default_rng(1))
+    lib["meta"] = dict(layer_materials=[l.material for l in s.layers][:2])   # library shorter than the stack
+    with pytest.raises(ValueError, match="not the stops' layers"):
+        CP.apply(_rows(st), st, lib, np.random.default_rng(1))
 
 
 def test_apply_untagged_capture_pulse_has_no_delay():
@@ -302,6 +306,14 @@ def test_check_runs_refuses_runs_that_cannot_be_pooled(tmp_path):
         _run(b, s, task=2, g4_seed=8, **kw)
         with pytest.raises(ValueError, match="differ"):
             CP.check_runs([a], [b], geo)
+    _run(b, s, task=2, g4_seed=8)
+    os.remove(b + ".src")                                                  # unhashed run (stale-binary risk)
+    with pytest.raises(ValueError, match="source hash"):
+        CP.check_runs([a], [b], geo)
+    _run(b, s, task=2, g4_seed=8)
+    json.dump(dict(config=dict(seed=8)), open(b + ".json", "w"))          # no physics / tmax_ns recorded
+    with pytest.raises(ValueError, match="no Geant4 physics"):
+        CP.check_runs([a], [b], geo)
     _run(b, s, task=2, g4_seed=8)
     open(b + ".geo", "a").write("birks G4_Al 0.1\n")
     with pytest.raises(ValueError, match="not the geometry"):

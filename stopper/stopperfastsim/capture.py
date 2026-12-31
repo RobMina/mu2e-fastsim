@@ -119,7 +119,7 @@ def _read_or_none(path):
 def check_runs(runs, held, geometry):
     """Checks that g4mucap runs can be pooled into one library and tested against the held-out ones: every run's
     .geo is `geometry` (geometry_text of the library's stack and rule), no run is given twice, no two runs share
-    (gun seed, task, Geant4 seed), and all share Geant4 physics, tmax_ns and g4mucap source (BASE.src). Returns
+    (gun seed, task, Geant4 seed), and all record and share Geant4 physics, tmax_ns and g4mucap source (BASE.src). Returns
     (physics, tmax_ns, source hash); raises ValueError."""
     every = [os.path.realpath(b) for b in list(runs) + list(held)]
     if len(set(every)) != len(every):
@@ -138,6 +138,9 @@ def check_runs(runs, held, geometry):
             raise ValueError(f"{b} and {keys[k]}: same gun seed, task and Geant4 seed (identical events)")
         keys[k] = b
         cfgs[b] = (cfg.get("physics"), cfg.get("tmax_ns"), _read_or_none(b + ".src"))
+        if None in cfgs[b]:
+            raise ValueError(f"{b}: no Geant4 physics, tmax_ns or source hash (BASE.json config, BASE.src): "
+                             "rerun it with run_g4.sbatch")
     if len(set(cfgs.values())) > 1:
         raise ValueError(f"runs differ in Geant4 physics, tmax_ns or g4mucap source: {sorted(set(cfgs.values()), key=str)}")
     return next(iter(cfgs.values())) if cfgs else (None, None, None)
