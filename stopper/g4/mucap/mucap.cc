@@ -29,7 +29,6 @@
 #include <vector>
 
 #include "G4Box.hh"
-#include "G4EmParameters.hh"
 #include "G4EmSaturation.hh"
 #include "G4Event.hh"
 #include "G4IonTable.hh"
@@ -306,7 +305,6 @@ int main(int argc, char** argv) {
     return 2;
   }
   rm->SetUserInitialization(pl);
-  G4EmParameters::Instance()->SetBirksActive(true);  // edep_q: Birks factors set up at initialisation
   rm->SetUserAction(new Gun);
   rm->SetUserAction(new Stepping);
   rm->SetUserAction(new Stacking);
