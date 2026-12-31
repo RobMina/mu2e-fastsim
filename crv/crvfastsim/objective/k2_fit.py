@@ -67,7 +67,9 @@ of the fitted values (K1 settlement).
 decision 2026-12-25, D2 option i) is ``k2_marginal``. It uses the same rows, forward, outer loop and held directions,
 and is selected in the CLI with ``--position-sigma-mm``. It holds the geometry at the start (``theta0``, the
 alignment's) and fits the response only (user decision 2026-12-28, option C; ``held_fixed`` and ``marginal`` in the
-report).
+report). The exact-chord fit and closure take the same hold (``hold_geometry``, CLI ``--hold-geometry``): without it, or
+a geometry prior, a sample that does not constrain the module translations (100 KPP lines: sigma ~1e8 mm) leaves the
+scoring step undetermined.
 
 Outputs contain detector data: keep them private (no raw KPP numbers in public repos).
 """
@@ -1064,6 +1066,40 @@ def _unit(n, i):
 
 
 NO_INFO_REL = 1e-12          # information below this fraction of the largest diagonal counts as none
+COLLAPSE_MIN, COLLAPSE_FRAC = 8, 0.1   # a step that swamps the information of more free parameters than this is a
+                                       # collapse (a variance driven to zero), not parameters losing their own
+SWAMP_REL = 1e-3                       # swamped: below NO_INFO_REL of the largest while keeping this much of its own
+NULL_REL = 1e-10             # free directions with an eigenvalue below this in the unit-diagonal metric: null (the
+                             # information is accumulated in float64 for either likelihood dtype)
+
+
+def null_directions(H, V, top=4):
+    """Free directions (orthogonal to the held ``V``) that ``H`` does not determine: eigen-directions of the
+    information in the unit-diagonal metric (y = sqrt(diag H) x) with an eigenvalue of magnitude below ``NULL_REL``
+    x the largest. Where single parameters have information but a
+    combination has none (100 KPP lines: T1 and T2 attenuation, speed and reflector at sigma ~1e7), inverting it gives
+    steps and variances of rounding noise (negative variances, a line search that fails). Returns (unit vectors in x
+    to hold: steps keep v . dx = 0, [their ``top`` largest loadings as (index, weight)]."""
+    n = len(H)
+    d = np.sqrt(np.diag(H))
+    d = np.where(np.isfinite(d) & (d > 0), d, 1.0)
+    Hs = H / np.outer(d, d)
+    cols = [V[:, j] / d for j in range(V.shape[1])]               # V^T dx = 0 <=> (V / d)^T dy = 0
+    Vs = _orth([c / np.linalg.norm(c) for c in cols if np.linalg.norm(c) > 0], n)  # _orth's tolerance: unit vectors
+    HV = Hs @ Vs
+    A = Hs - Vs @ HV.T - HV @ Vs.T + Vs @ (Vs.T @ HV) @ Vs.T + Vs @ Vs.T    # P Hs P + Vs Vs^T: held -> eigenvalue 1
+    w, U = np.linalg.eigh(0.5 * (A + A.T))
+    cut = NULL_REL * max(float(w[-1]), 1.0)
+    out, load = [], []
+    # |w| < cut: rounding leaves a null eigenvalue of either sign; a clearly negative one is not "no information"
+    # but an information that is not positive (scoring stops on it). The held directions have eigenvalue 1 in A
+    for k in np.flatnonzero(np.abs(w) < cut):
+        v = U[:, k] * d                                            # u . dy = (d u) . dx
+        v /= np.linalg.norm(v)
+        o = np.argsort(-np.abs(U[:, k]))[:top]
+        out.append(v)
+        load.append([(int(i), round(float(U[i, k]), 3)) for i in o])
+    return out, load
 
 
 def no_information(H):
@@ -1188,9 +1224,13 @@ def scoring(prob, layout, x0, nom, *, V, dtype="float64", prior=None, max_iter=3
             evaluator=None):
     """Fisher scoring from ``x0`` with steps orthogonal to ``V``; backtracking on the NLL. Returns dict x, nll,
     H (expected information at x), cov (its constrained inverse), n_iter, decrement, info_error (None, or the
-    message of a non-finite information or step: scoring stops at the last finite point), V (``V`` plus the unit
+    message of a non-finite information or step, or of an information not positive on the free parameters (a
+    negative decrement, or of a step that takes the information of many free parameters away at once: a collapse,
+    as where a row's variance runs to zero and its information swamps the rest): scoring stops at the last accepted
+    point), V (``V`` plus the unit
     vectors of parameters whose information vanished on the way: :func:`no_information`; they are held from that
-    iteration) and lost_information (their names)."""
+    iteration) and lost_information (their names), null_directions (the largest loadings of the free combinations
+    without information, :func:`null_directions`, held from the iteration they are found)."""
     evaluate_ = evaluate if evaluator is None else evaluator
     x = np.asarray(x0, float).copy()
     f, g, H = evaluate_(prob, layout, x, nom, dtype=dtype, prior=prior, info=True)
@@ -1200,7 +1240,7 @@ def scoring(prob, layout, x0, nom, *, V, dtype="float64", prior=None, max_iter=3
     it = 0
     info_error = None
     names = layout.names()
-    lost = []
+    lost, nulls = [], []
     for it in range(1, max_iter + 1):
         new = np.flatnonzero(no_information(H) & ~held_mask(V, layout.n))
         if len(new):                                # information vanished at this point: hold those parameters too
@@ -1208,6 +1248,13 @@ def scoring(prob, layout, x0, nom, *, V, dtype="float64", prior=None, max_iter=3
             log(f"# scoring: iteration {it}: {len(new)} parameters lost their information and are held: "
                 f"{', '.join(names[i] for i in new[:8])}")
             V = _orth([V[:, j] for j in range(V.shape[1])] + [_unit(layout.n, i) for i in new], layout.n)
+        if np.all(np.isfinite(H)) and np.all(np.isfinite(V)):
+            nv, load = null_directions(H, V)
+            if nv:                                  # combinations without information: held from this iteration
+                nulls += [[(names[i], w) for i, w in ld] for ld in load]
+                log(f"# scoring: iteration {it}: {len(nv)} free directions without information are held: "
+                    f"{nulls[-len(nv):][:3]}")
+                V = _orth([V[:, j] for j in range(V.shape[1])] + nv, layout.n)
         Pg = g - V @ (V.T @ g)
         C = constrained_inverse(H, V)
         with np.errstate(invalid="ignore", over="ignore"):
@@ -1223,6 +1270,12 @@ def scoring(prob, layout, x0, nom, *, V, dtype="float64", prior=None, max_iter=3
             log(f"# scoring: {info_error}")
             break
         dec = float(-Pg @ step)
+        if dec < -tol:                              # C is not positive on the free subspace: the step is not a descent
+            info_error = (f"the information is not positive on the free parameters at iteration {it} (decrement "
+                          f"{dec:.3g}): weakly determined directions are free; hold them or give a prior. "
+                          f"{_weakest(H, V, names)}")
+            log(f"# scoring: {info_error}")
+            break
         if dec < tol:
             break
         t = 1.0
@@ -1240,10 +1293,24 @@ def scoring(prob, layout, x0, nom, *, V, dtype="float64", prior=None, max_iter=3
             info_error = str(err)
             log(f"# scoring: stopped at iteration {it}: {err}")
             break
+        free = ~held_mask(V, layout.n) & ~no_information(H)
+        d0, d1 = np.diag(H), np.diag(H1)
+        gone = np.flatnonzero(free & no_information(H1))
+        if np.all(np.isfinite(d1)):                 # parameters that lose their own information (a channel whose rows
+            gone = gone[d1[gone] > SWAMP_REL * d0[gone]]    # go unlit) are held as before; swamped ones are not lost
+        if len(gone) > max(COLLAPSE_MIN, COLLAPSE_FRAC * free.sum()):
+            # 100 KPP lines: one step took 471 of ~480 free parameters' information (relative to the largest diagonal)
+            # away; holding them all then passed as convergence. The step is refused instead
+            top = names[int(np.argmax(d1))] if np.all(np.isfinite(d1)) else "non-finite"
+            info_error = (f"the step at iteration {it} takes the information of {len(gone)} of {int(free.sum())} free "
+                          f"parameters away (largest information there: {top}; a variance driven to zero?): "
+                          f"stopped at the last point; {', '.join(names[i] for i in gone[:6])}")
+            log(f"# scoring: {info_error}")
+            break
         x, f, g, H = x + t * step, f1, g1, H1
         log(f"# scoring {it}: nll {f:.6f}, decrement {dec:.3g}, step {t:g}")
     return dict(x=x, nll=f, H=H, cov=constrained_inverse(H, V), n_iter=it, decrement=dec, info_error=info_error,
-                V=V, lost_information=lost)
+                V=V, lost_information=lost, null_directions=nulls)
 
 
 def _weakest(H, V, names, k=3, top=5):
@@ -1273,12 +1340,13 @@ def fit_problem_rows(make_problem, layout, x0, nom, *, dtype="float64", prior=No
     linearised parameter moves by more than ``tol_sigma`` of its error. Returns the scoring result of the last pass
     plus ``V`` (held directions), ``t1`` (report), ``n_outer``, ``converged``, ``shifts`` (largest |move| / sigma
     per pass) and ``shift_names`` (the parameter of each finite one), ``untested_linear`` (linearised parameters whose final variance is NaN or negative),
-    ``lost_information`` (parameters held during scoring because their information vanished), ``halvings`` (outer
+    ``lost_information`` (parameters held during scoring because their information vanished), ``null_directions``
+    (free combinations without information, held from the iteration scoring found them), ``halvings`` (outer
     steps halved: a new reference whose exact NLL is above the last accepted reference's is moved half way back to it
     and re-linearised, at most ``OUTER_HALVINGS`` in a fit). The held directions
     start as :func:`gauge_directions` (with the never-seen channels) and the T1 nulls, plus the unit vectors of the
     global indices ``hold`` (held at their values in ``x0``; reported as ``held_fixed``). It stops, not
-    converged, when no linearised parameter has an error or scoring met a non-finite information
+    converged, when no linearised parameter has an error or scoring met a non-finite or non-positive information
     (``info_error``). ``evaluator(prob, layout, x, nom, dtype=, prior=, info=)`` (default :func:`evaluate`) and
     ``final_info(prob, layout, x, nom, dtype=, prior=)`` (the information of the covariance at the end; default the
     evaluator's) let other row models (the track-offset marginal) use the loop; a problem with ``seed_view()`` seeds
@@ -1291,7 +1359,7 @@ def fit_problem_rows(make_problem, layout, x0, nom, *, dtype="float64", prior=No
         raise ValueError("hold takes global parameter indices")
     fixed = [_unit(layout.n, i) for i in hold]
     V, t1 = None, None
-    shifts, shift_names, lost = [], [], []
+    shifts, shift_names, lost, nulls = [], [], [], []
     res = None
     converged = False
     f_acc, x_acc, halvings = None, None, 0     # the last accepted reference, its exact NLL; steps halved in all
@@ -1321,19 +1389,20 @@ def fit_problem_rows(make_problem, layout, x0, nom, *, dtype="float64", prior=No
                 raise ValueError("the start has a non-finite NLL: no information to set the held directions")
             gauge = fixed + gauge_directions(layout, H0, prob)
             V0 = _orth(gauge, layout.n)
-            nulls, t1 = t1_block(layout, H0, V0, t1_null, prob) if t1_null else ([], None)
-            V = _orth(gauge + nulls, layout.n)
+            t1_dirs, t1 = t1_block(layout, H0, V0, t1_null, prob) if t1_null else ([], None)
+            V = _orth(gauge + t1_dirs, layout.n)
             f_acc, x_acc = ev(prob, layout, x, nom, dtype=dtype, prior=prior, info=False)[0], x.copy()
         res = scoring(prob, layout, x, nom, V=V, dtype=dtype, prior=prior, max_iter=max_iter, tol=scoring_tol, log=log,
                       evaluator=ev)
         lost += res["lost_information"]
+        nulls += res["null_directions"]
         V = res["V"]                            # parameters whose information vanished stay held from here on
         var = np.diag(res["cov"])[LINEAR]
         # zero: held (spanned by V; rounding may leave it at -1e-16); NaN or negative: no error
         untested = (~np.isfinite(var) | (var < 0)) & ~held_mask(V, layout.n)[LINEAR]
         sig = np.sqrt(np.where(untested, 0.0, np.clip(var, 0.0, None)))
         mv = np.abs(res["x"] - x)[LINEAR]
-        ok = sig > 0
+        ok = (sig > 0) & ~held_mask(V, layout.n)[LINEAR]   # a held parameter (rounding variance) tests nothing
         if untested.any():
             log(f"# warning: {int(untested.sum())} linearised parameters have a non-finite or negative variance: "
                 f"their moves are not tested")
@@ -1366,7 +1435,8 @@ def fit_problem_rows(make_problem, layout, x0, nom, *, dtype="float64", prior=No
             f"{', '.join(neg[:8])}")
     vl = np.diag(res["cov"])[LINEAR]
     untested = [names[i] for i in np.arange(layout.n)[LINEAR][(~np.isfinite(vl) | (vl < 0)) & ~held[LINEAR]]]
-    return dict(res, V=V, W=W, negative_variance=neg, untested_linear=untested, lost_information=lost, t1=t1,
+    return dict(res, V=V, W=W, negative_variance=neg, untested_linear=untested, lost_information=lost,
+                null_directions=nulls, t1=t1,
                 n_outer=outer, converged=converged, shifts=shifts, shift_names=shift_names, halvings=halvings,
                 held_fixed=[GLOBALS[i] for i in hold],
                 n_rows=int(len(getattr(prob, "rows", prob).q)),
@@ -1380,9 +1450,11 @@ def _layout(lin, use=None):
 
 
 def fit(lines, obs, geom, cfg, scfg, tables, pmap, nom, *, detector_z0_mm, theta0=None, prior=None,
-        dtype="float64", chunk_steps=1024, t1_null=1, max_outer=6, tol_sigma=0.05, structure=None, log=print):
+        dtype="float64", chunk_steps=1024, t1_null=1, max_outer=6, tol_sigma=0.05, structure=None,
+        hold_geometry=False, log=print):
     """Fit observations ``obs`` (:func:`observations`) of ``lines`` from the nominal start (geometry ``theta0``).
-    Every reference uses one forward row structure (``structure``, see :class:`Forward`; default a new dict)."""
+    Every reference uses one forward row structure (``structure``, see :class:`Forward`; default a new dict).
+    ``hold_geometry``: every geometry parameter held at ``theta0`` (module docstring, Track position)."""
     structure = {} if structure is None else structure
     lin0 = linearize(lines, geom, cfg, scfg, tables, pmap, nom, Reference(
         np.zeros(G) if theta0 is None else np.asarray(theta0, float)), detector_z0_mm=detector_z0_mm, dtype=dtype,
@@ -1399,7 +1471,7 @@ def fit(lines, obs, geom, cfg, scfg, tables, pmap, nom, *, detector_z0_mm, theta
 
     x0 = start_vector(layout, nom, theta0)
     out = fit_problem_rows(make, layout, x0, nom, dtype=dtype, prior=prior, t1_null=t1_null, max_outer=max_outer,
-                           tol_sigma=tol_sigma, log=log)
+                           tol_sigma=tol_sigma, log=log, hold=np.arange(G) if hold_geometry else None)
     out["layout"] = layout
     return out
 
@@ -1455,9 +1527,10 @@ def truth_vector(layout, nom, overrides=None, e_sigma=0.1, o_sigma=0.5, rng=None
 
 def closure(lines, geom, cfg, scfg, tables, pmap, nom, *, detector_z0_mm, truth_overrides=None, e_sigma=0.1,
             o_sigma=0.5, seed=0, dtype="float64", chunk_steps=1024, t1_null=1, max_outer=6, tol_sigma=0.05,
-            prior=None, log=print):
+            prior=None, hold_geometry=False, log=print):
     """K7: pseudo-data from the forward at the truth (geometry, attenuation and speed of ``truth_overrides``), then
-    :func:`fit` from the nominal start. Returns dict truth, fit, pulls (globals), e/o pull summaries. The truth and
+    :func:`fit` from the nominal start (``hold_geometry``: the geometry held at the truth's, as
+    ``k2_marginal.closure`` holds it). Returns dict truth, fit, pulls (globals), e/o pull summaries. The truth and
     the fit share one forward row structure (the nominal's), so the closure tests the fit, not that discretisation."""
     rng = np.random.default_rng(seed)
     structure = {}
@@ -1476,8 +1549,8 @@ def closure(lines, geom, cfg, scfg, tables, pmap, nom, *, detector_z0_mm, truth_
                        t=np.full(len(obs.key), np.nan))
     obs.seen[k], obs.logq[k], obs.t[k] = smp.seen, smp.logq, smp.tobs
     res = fit(lines, obs, geom, cfg, scfg, tables, pmap, nom, detector_z0_mm=detector_z0_mm, prior=prior,
-              dtype=dtype, chunk_steps=chunk_steps, t1_null=t1_null, max_outer=max_outer, tol_sigma=tol_sigma,
-              structure=structure, log=log)
+              theta0=xt[:G] if hold_geometry else None, dtype=dtype, chunk_steps=chunk_steps, t1_null=t1_null,
+              max_outer=max_outer, tol_sigma=tol_sigma, structure=structure, hold_geometry=hold_geometry, log=log)
     if not np.array_equal(res["layout"].channels, layout.channels):
         raise RuntimeError("the fit's channels differ from the truth's")
     return dict(truth=xt, layout=layout, fit=res, **pulls(res, xt, layout))
@@ -1541,7 +1614,7 @@ def report(res, nom, *, label=None):
                shift_names=list(res.get("shift_names", [])), halvings=res.get("halvings"),
                decrement=float(res["decrement"]), globals=glob, sectors=sectors, t1_block=res["t1"],
                negative_variance=list(res.get("negative_variance", [])), reference=res["ref"], nominal=asdict(nom),
-               held_fixed=list(res.get("held_fixed", [])))
+               held_fixed=list(res.get("held_fixed", [])), null_directions=list(res.get("null_directions", [])))
     e, o = x[P:P + layout.nc], x[P + layout.nc:]
     out["channel_spread"] = dict(e=dict(mean=float(e.mean()), rms=float(e.std())) if layout.nc else None,
                                  o=dict(mean=float(o.mean()), rms=float(o.std())) if layout.nc else None)
@@ -1606,6 +1679,9 @@ def main(argv=None):
         a.add_argument("--marginal-strip-points", type=int, default=6)
         a.add_argument("--p-accidental", type=float, default=1e-4,
                        help="probability of a pulse on a bar the moved line does not cross")
+        a.add_argument("--hold-geometry", action="store_true",
+                       help="exact chords: hold every geometry parameter (fit: at the alignment's theta, else 0; "
+                            "closure: at the truth), as the marginal fit always does")
         if name == "closure":
             a.add_argument("--truth", help="JSON {global name: value} of the truth (others nominal)")
             a.add_argument("--e-sigma", type=float, default=0.1)
@@ -1634,9 +1710,12 @@ def main(argv=None):
             keep = rows["line"] < args.max_lines
             rows = {k: (v[keep] if np.ndim(v) and len(v) == len(keep) else v) for k, v in rows.items()}
         theta0 = None if prior is None else _theta_of(prior)
+        if args.hold_geometry and mg is None and prior is None:
+            print("# --hold-geometry without --alignment: the geometry is held at the nominal (0)")
         if mg is None:
             obs = observations(rows, 4 * geom.nbars)
-            res = fit(lines, obs, geom, chain.response, chain.sipm, tables, pmap, nom, theta0=theta0, **kw)
+            res = fit(lines, obs, geom, chain.response, chain.sipm, tables, pmap, nom, theta0=theta0,
+                      hold_geometry=args.hold_geometry, **kw)
         else:
             obs = M.observations(rows, 4 * geom.nbars)
             res = M.fit_data(lines, obs, geom, chain.response, chain.sipm, tables, pmap, nom, mg, theta0=theta0,
@@ -1653,7 +1732,8 @@ def main(argv=None):
         truth = json.load(open(args.truth)) if args.truth else None
         if mg is None:
             c = closure(lines, geom, chain.response, chain.sipm, tables, pmap, nom, truth_overrides=truth,
-                        e_sigma=args.e_sigma, o_sigma=args.o_sigma, seed=args.seed, **kw)
+                        e_sigma=args.e_sigma, o_sigma=args.o_sigma, seed=args.seed, hold_geometry=args.hold_geometry,
+                        **kw)
         else:
             c = M.closure(lines, geom, chain.response, chain.sipm, tables, pmap, nom, mg, truth_overrides=truth,
                           e_sigma=args.e_sigma, o_sigma=args.o_sigma, seed=args.seed, **kw)

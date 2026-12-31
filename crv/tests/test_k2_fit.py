@@ -1,6 +1,8 @@
 """K2 fit driver (``k2_fit``): the row likelihood and its gradient, the expected information, the gauges and the
 degenerate T1 combination, closure on a synthetic linearised problem in float32 and float64, and the K7 closure through
 the real forward on the synthetic layer (slow)."""
+import json
+
 import numpy as np
 import pytest
 
@@ -359,6 +361,7 @@ def test_gauges_hold_module_sums_and_empty_parameters():
         assert abs(x[i]) < 1e-12 and sig[i] < 1e-6 and held[i]
     assert not held[F.GI["T10.log_reflector"]] and not held[F.GI["EX0.log_atten"]]
     rep = F.report(dict(res, layout=layout), NOM)
+    json.dumps(rep, allow_nan=True, default=float)                   # as the CLI writes it (T1 rows: t1_block nulls)
     assert rep["globals"]["T2.log_threshold"]["held"] and "sigma" in rep["globals"]["EX0.log_atten"]
     assert set(rep["sectors"]) == {"EX", "T1"} and rep["sectors"]["EX"]["yield_mean_e"]["sigma"] > 0
 
@@ -429,6 +432,113 @@ def test_scoring_holds_a_parameter_whose_information_vanishes():
     assert res["lost_information"] == ["EX0.log_speed"] and res["info_error"] is None
     assert F.held_mask(res["V"], n)[k] and np.all(np.isfinite(res["cov"]))
     assert np.all(np.isfinite(res["x"]))
+
+
+def test_scoring_stops_where_the_information_is_not_positive():
+    """An information that is not positive on the free parameters (weak directions left free: 100 KPP lines with the
+    module translations free gave a first step ~1e13 too large, then a negative decrement that passed as convergence)
+    gives no descent step: scoring stops with an ``info_error`` at the start point."""
+    layout = F.Layout(np.array([7]), np.array([0]))
+    n = layout.n
+    A = np.eye(n)
+    A[0, 1] = A[1, 0] = 2.0                         # a positive diagonal, eigenvalue -1 along (1, -1)
+    a = np.zeros(n)
+    a[:2] = 0.1, -0.1                               # the start lies along that direction
+
+    def evaluator(prob, layout, x, nom, dtype=None, prior=None, info=False):
+        d = x - a
+        f, g = 0.5 * d @ np.abs(A) @ d, A @ d
+        return (f, g, A.copy()) if info else (f, None, None)
+
+    res = F.scoring(None, layout, np.zeros(n), NOM, V=np.zeros((n, 0)), evaluator=evaluator, log=lambda *_: None)
+    assert res["info_error"] and "not positive" in res["info_error"]
+    assert np.array_equal(res["x"], np.zeros(n))
+
+
+def test_scoring_refuses_a_step_that_collapses_the_information():
+    """A step to a point where one parameter's information swamps the rest (a row variance run to zero: 100 KPP lines
+    lost 471 of ~480 parameters in one step, then every parameter was held and the fit passed as converged) is
+    refused: scoring stops at the last point with an ``info_error`` and holds nothing."""
+    layout = F.Layout(np.array([7]), np.array([0]))
+    n = layout.n
+    A = np.eye(n)
+    a = np.full(n, 0.1)
+
+    def evaluator(prob, layout, x, nom, dtype=None, prior=None, info=False):
+        d = x - a
+        H = A.copy()
+        if np.any(x):
+            H[0, 0] = 1e15                          # beyond NO_INFO_REL of every other diagonal
+        return (0.5 * d @ d, d, H) if info else (0.5 * d @ d, None, None)
+
+    res = F.scoring(None, layout, np.zeros(n), NOM, V=np.zeros((n, 0)), evaluator=evaluator, log=lambda *_: None)
+    assert res["info_error"] and "takes the information" in res["info_error"]
+    assert np.array_equal(res["x"], np.zeros(n)) and not res["lost_information"] and res["V"].shape[1] == 0
+
+
+def test_scoring_holds_many_parameters_that_lose_their_own_information():
+    """Many parameters whose own information vanishes in one step (the rows of many channels going unlit) are not a
+    collapse: they are held, and scoring goes on."""
+    layout = F.Layout(np.array([7]), np.array([0]))
+    n = layout.n
+    a = np.full(n, 0.1)
+    lose = np.arange(20)
+
+    def evaluator(prob, layout, x, nom, dtype=None, prior=None, info=False):
+        d = x - a
+        H = np.eye(n)
+        if np.any(x):
+            H[lose, lose] = 0.0
+        return (0.5 * d @ d, d, H) if info else (0.5 * d @ d, None, None)
+
+    res = F.scoring(None, layout, np.zeros(n), NOM, V=np.zeros((n, 0)), evaluator=evaluator, log=lambda *_: None)
+    assert res["info_error"] is None
+    assert set(res["lost_information"]) == {layout.names()[i] for i in lose}
+    assert F.held_mask(res["V"], n)[lose].all()
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_scoring_holds_a_combination_without_information(dtype):
+    """Two parameters that each have information but whose difference has none (scaled 1e3 apart, as response
+    parameters of different units are): the combination is held (``null_directions``), the step and the covariance
+    stay finite with no negative variance, and the determined parameters still reach the optimum."""
+    layout = F.Layout(np.array([7]), np.array([0]))
+    n = layout.n
+    rng = np.random.default_rng(5)
+    i, j = F.GI["T10.log_atten"], F.GI["T10.log_reflector"]
+    J = rng.normal(0, 1.0, (3 * n, n))
+    J[:, j] = 1e3 * J[:, i]                         # column j = 1e3 x column i: x_i + 1e3 x_j is all the rows see
+    J = J.astype(dtype).astype(np.float64)          # derivatives rounded to the fit dtype, summed in float64
+    A = J.T @ J
+    a = rng.normal(0, 0.1, n)
+
+    def evaluator(prob, layout, x, nom, dtype=None, prior=None, info=False):
+        d = x - a
+        f, g = 0.5 * d @ A @ d, A @ d
+        return (f, g, A.copy()) if info else (f, None, None)
+
+    res = F.scoring(None, layout, np.zeros(n), NOM, V=np.zeros((n, 0)), dtype=dtype, evaluator=evaluator,
+                    log=lambda *_: None)
+    assert res["info_error"] is None and len(res["null_directions"]) == 1
+    assert {nm for nm, _ in res["null_directions"][0][:2]} == {"T10.log_atten", "T10.log_reflector"}
+    assert np.all(np.isfinite(res["x"])) and np.all(np.isfinite(res["cov"]))
+    assert np.diag(res["cov"]).min() > -1e-9 * np.diag(res["cov"]).max()
+    others = np.setdiff1d(np.arange(n), [i, j])
+    # float32-rounded derivatives leave the null combination ~eps32 off exact: the held direction then carries a
+    # little of the other parameters (1e-6 of a 0.1 start in CI)
+    t_o, t_c = (1e-6, 1e-6) if dtype == "float64" else (1e-5, 1e-3)
+    np.testing.assert_allclose(res["x"][others], a[others], atol=t_o)
+    np.testing.assert_allclose(res["x"][i] + 1e3 * res["x"][j], a[i] + 1e3 * a[j], atol=t_c)
+
+
+def test_null_directions_leave_determined_problems_alone():
+    """A well-conditioned information has no null direction, with or without held directions (they are not null)."""
+    n = 12
+    B = np.random.default_rng(6).normal(0, 1.0, (40, n))
+    H = B.T @ B * np.outer(np.logspace(0, 4, n), np.logspace(0, 4, n)) ** 0.5   # diagonals 1 .. 1e4
+    V = F._orth([F._unit(n, 0), F._unit(n, 3) + F._unit(n, 7)], n)
+    assert F.null_directions(H, V)[0] == []
+    assert F.null_directions(H, np.zeros((n, 0)))[0] == []
 
 
 def test_t1_degenerate_combination_is_held():
@@ -550,3 +660,31 @@ def test_closure_through_the_forward(dtype):
     for n in ("EX0.log_atten", "EX0.log_speed"):
         i = F.GI[n]
         assert sig[i] > 0 and abs(res["x"][i] - c["truth"][i]) < 4 * sig[i]
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_closure_through_the_forward_holds_geometry(dtype):
+    """``hold_geometry`` (option C for exact chords): no geometry prior, every geometry parameter held at the truth's
+    (here moved: EX.az, EX.wy), the response fitted; it closes and the geometry does not move."""
+    from test_expected_mode import _config, _geometry, _table
+    from crvfastsim.response import sipm
+    from test_k2_forecast import _lines
+    geom, cfg, L = _geometry(8), _config(), _table()
+    lines = _lines(geom, 200, seed=41)
+    truth = {"EX0.log_atten": 0.05, "EX0.log_speed": -0.03, "EX.az": 0.03, "EX.wy": 0.2,
+             "log_sigma_log_pe": np.log(0.27), "walk": 0.7, "EX.log_threshold": 0.04}
+    c = F.closure(lines, geom, cfg, sipm.MU2E_CRV_SIPM, {"synth": L}, _smooth_pmap(), NOM, detector_z0_mm=0.0,
+                  truth_overrides=truth, seed=5, dtype=dtype, chunk_steps=64, hold_geometry=True,
+                  log=lambda *_: None)
+    res = c["fit"]
+    assert res["converged"] and res["info_error"] is None, _diag(res)
+    assert res["held_fixed"] == list(F.GLOBALS[:F.G])
+    assert all(isinstance(nm, str) for d in res["null_directions"] for nm, _ in d)  # loadings, not the T1 vectors
+    json.dumps(F.report(res, NOM), allow_nan=True, default=float)    # as the CLI writes it
+    np.testing.assert_allclose(res["x"][:F.G], c["truth"][:F.G], rtol=0, atol=1e-9)   # held through V: rounding
+    assert F.held_mask(res["V"], len(res["x"]))[:F.G].all()
+    assert c["pulls"] and all(abs(v) < 4 for v in c["pulls"].values()), f"{c['pulls']} {_diag(res)}"
+    assert not set(c["pulls"]) & set(F.GLOBALS[:F.G])
+    for k in ("pulls_e", "pulls_o"):
+        assert c[k]["n"] > 0 and c[k]["max_abs"] < 4.5 and abs(c[k]["mean"]) < 0.6, f"{k} {c[k]} {_diag(res)}"
