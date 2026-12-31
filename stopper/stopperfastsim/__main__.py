@@ -522,6 +522,118 @@ def cmd_epm_gun(a):
     print(json.dumps({k: v for k, v in summary.items() if k != "disk_origin"}))
 
 
+def _placed_stack(a):
+    from trkfastsim import geometry as tg
+    e = {x["name"]: x for x in load_plan(a.plan)}.get(a.name)
+    if e is None:
+        raise SystemExit(f"no stack {a.name!r} in {a.plan}")
+    stack, _ = stack_for(e["spec"], e["gap"], e["pose"], e["y"], e["x"], tg.from_gdml(_gdml(a)))
+    return stack, _tag_rule(a, e["spec"])
+
+
+def cmd_capture_gun(a):
+    """mu- at rest at tagged stops for stopper/g4/mucap (capture.write_g4_inputs)."""
+    import pandas as pd
+    from . import capture as CP
+    stack, rule = _placed_stack(a)
+    n = {}
+    for item in a.n:
+        m, _, k = item.partition("=")
+        if not k or int(k) < 1:
+            raise SystemExit(f"--n {item!r}: MATERIAL=N with N >= 1")
+        n[m] = int(k)
+    stops = pd.read_parquet(a.stops)
+    gun = CP.draw_gun(stops, n, np.random.default_rng([int(a.seed), int(a.task), 29]))
+    CP.write_g4_inputs(stack, rule, gun, a.out_base)
+    summary = dict(name=a.name, stops=os.path.abspath(a.stops), n=n, seed=a.seed, task=a.task, events=len(gun),
+                   layers=gun["layer"].value_counts().sort_index().to_dict())
+    with open(a.out_base + "_gun.json", "w") as fh:
+        json.dump(summary, fh, indent=1, default=int)
+    print(json.dumps(summary, default=int))
+
+
+def cmd_capture_library(a):
+    """Capture library from Geant4 runs, tested against held-out runs (capture.build_library, heldout_test)."""
+    import pandas as pd
+    from scipy import stats
+    from . import capture as CP
+    from . import stops as S
+    stack, rule = _placed_stack(a)
+    sw = S.StopperWorld(stack)
+    n_layers = len(stack.layers)
+
+    def captures(bases):
+        caps, kinds, g4 = [], dict(decay=0, capture=0, other=0), set()
+        prods = []
+        for b in bases:
+            ev, dep, meta = CP.read_g4(b)
+            g4.add(meta.get("geant4", "?"))
+            for k, v in meta.get("kinds", {}).items():
+                kinds[k] = kinds.get(k, 0) + int(v)
+            caps.append(CP.capture_pulses(ev, dep, sw, rule, energy=a.energy).assign(run=os.path.basename(b)))
+            prods.append(ev[ev["kind"] == 1])
+        c = pd.concat(caps, ignore_index=True)
+        p = pd.concat(prods, ignore_index=True)
+        mean = {k: float(p[k].mean()) for k in ("n_n", "n_gamma", "n_p", "n_d", "n_t", "n_he3", "n_alpha")} if len(p) else {}
+        return c, kinds, sorted(g4), mean
+
+    train, k_tr, g4_tr, prod_tr = captures(a.runs)
+    lib = CP.build_library(train, n_layers, meta=dict(runs=[os.path.abspath(b) for b in a.runs], energy=a.energy,
+                                                       rule=dict(roles=list(rule.roles), threshold_mev=rule.threshold_mev,
+                                                                 window_ns=rule.window_ns, bar_width_mm=rule.bar_width_mm),
+                                                       geant4=g4_tr, plan=os.path.abspath(a.plan), name=a.name))
+    sha = CP.save(lib, a.out)
+    summary = dict(library=os.path.abspath(a.out), sha256=sha, energy=a.energy, geant4=g4_tr, kinds_train=k_tr,
+                   products_per_capture=prod_tr, n_capture=lib["n_capture"].tolist(), n_pulse=lib["n_pulse"].tolist(),
+                   p_pulse=[None if np.isnan(x) else float(x) for x in CP.p_pulse(lib)],
+                   layers=[dict(layer=j, material=l.material, role=l.role) for j, l in enumerate(stack.layers)],
+                   offsets_ns=dict(n=int(len(lib["offsets_ns"])),
+                                   quantiles={q: float(np.quantile(lib["offsets_ns"], q)) for q in (0.5, 0.9, 0.99)}
+                                   if len(lib["offsets_ns"]) else {}))
+    if a.held:
+        held, k_ho, _, _ = captures(a.held)
+        t = CP.heldout_test(lib, held, min_n=a.min_n)
+        n = max(t["ndf"], 1)
+        zmax = float(stats.norm.ppf(1 - 0.05 / (2 * n)))
+        t.update(kinds_held=k_ho, chi2_p=float(stats.chi2.sf(t["chi2"], t["ndf"])) if t["ndf"] else None,
+                 max_abs_z=max((abs(r["z"]) for r in t["rows"]), default=0.0), multi_test_z=zmax,
+                 all_within_2sigma=all(abs(r["z"]) <= 2 for r in t["rows"]))
+        summary["heldout"] = t
+    if a.captures_out:
+        train.to_parquet(a.captures_out)
+    with open(a.summary, "w") as fh:
+        json.dump(summary, fh, indent=1, default=float)
+    print(json.dumps({k: summary[k] for k in ("sha256", "n_capture", "n_pulse", "p_pulse")}))
+
+
+def cmd_capture_rescore(a):
+    """Capture pulses added to `pulses` outputs (capture.apply): one output per input, same name, in --out-dir."""
+    import glob
+    import pandas as pd
+    from . import capture as CP
+    files = sorted(glob.glob(a.pulses))
+    if not files:
+        raise SystemExit(f"no files match {a.pulses!r}")
+    lib = CP.load(a.library)
+    stops = pd.read_parquet(a.stops)
+    os.makedirs(a.out_dir, exist_ok=True)
+    counts = dict(rows=0, captures=0, capture_pulses=0, pulses_before=0, pulses_after=0)
+    for k, f in enumerate(files):
+        rows = pd.read_parquet(f)
+        out = CP.apply(rows, stops, lib, np.random.default_rng([int(a.seed), k, 23]), dtype=a.dtype)
+        counts["rows"] += len(out)
+        counts["captures"] += int(((out["charge"] < 0) & (out["e_pdg"] == 0)).sum())
+        counts["capture_pulses"] += int(out["capture_pulse"].sum())
+        counts["pulses_before"] += int(rows["pulse"].sum())
+        counts["pulses_after"] += int(out["pulse"].sum())
+        out.to_parquet(os.path.join(a.out_dir, os.path.basename(f)))
+    summary = dict(CP.library_path_info(a.library), pulses=a.pulses, files=len(files), stops=os.path.abspath(a.stops),
+                   seed=a.seed, dtype=a.dtype, counts=counts)
+    with open(a.summary, "w") as fh:
+        json.dump(summary, fh, indent=1)
+    print(json.dumps(counts))
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="stopperfastsim", description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -631,6 +743,40 @@ def main(argv=None):
     u.add_argument("--out", required=True, help="one row per decay at a tagged stop (parquet)")
     u.add_argument("--summary", required=True, help="JSON summary")
     u.set_defaults(fn=cmd_pulses)
+    c = sub.add_parser("capture-gun", help="mu- at rest at tagged stops for the Geant4 capture response (g4mucap)")
+    c.add_argument("--plan", required=True, help="the JSON plan the multi run used (places the stack)")
+    c.add_argument("--name", required=True, help="stack name in the plan")
+    c.add_argument("--stops", required=True, help="tagged stops of `tagged` (parquet)")
+    c.add_argument("--tag-rule", help="JSON tag rule (default: the spec's \"tag\" block): its counters are scored")
+    c.add_argument("--n", action="append", required=True, help="MATERIAL=N: N stops drawn among the tagged mu- stops "
+                   "in MATERIAL (repeat for each material)")
+    c.add_argument("--seed", type=int, default=1)
+    c.add_argument("--task", type=int, default=1, help="task number (seed stream)")
+    c.add_argument("--gdml")
+    c.add_argument("--out-base", required=True, help="writes OUT_BASE.geo, .prim, _gun.parquet, _gun.json")
+    c.set_defaults(fn=cmd_capture_gun)
+    cl = sub.add_parser("capture-library", help="capture response library from g4mucap runs, held-out test")
+    cl.add_argument("--plan", required=True)
+    cl.add_argument("--name", required=True)
+    cl.add_argument("--tag-rule")
+    cl.add_argument("--gdml")
+    cl.add_argument("--runs", nargs="+", required=True, help="g4mucap output bases (with their capture-gun files)")
+    cl.add_argument("--held", nargs="*", default=[], help="held-out g4mucap output bases")
+    cl.add_argument("--energy", choices=("edep", "edep_q"), default="edep", help="raw or Birks-quenched deposits")
+    cl.add_argument("--min-n", type=int, default=20, help="held-out test: least captures per layer in both")
+    cl.add_argument("--captures-out", help="also write the training captures (parquet)")
+    cl.add_argument("--out", required=True, help="library (npz)")
+    cl.add_argument("--summary", required=True, help="JSON summary")
+    cl.set_defaults(fn=cmd_capture_library)
+    cr = sub.add_parser("capture-rescore", help="capture pulses added to `pulses` outputs from a capture library")
+    cr.add_argument("--pulses", required=True, help="glob of `pulses` outputs (parquet)")
+    cr.add_argument("--stops", required=True, help="the tagged stops their src_row points into (parquet)")
+    cr.add_argument("--library", required=True, help="capture library (npz)")
+    cr.add_argument("--dtype", choices=("float64", "float32"), default="float64")
+    cr.add_argument("--seed", type=int, default=1)
+    cr.add_argument("--out-dir", required=True)
+    cr.add_argument("--summary", required=True)
+    cr.set_defaults(fn=cmd_capture_rescore)
     g = sub.add_parser("geometry", help="print a stopper spec")
     g.add_argument("--spec", required=True, help="stopper spec (JSON)")
     g.add_argument("--tilt", type=float, default=None, help="deg (default: the spec's pose, else 90 = upright)")

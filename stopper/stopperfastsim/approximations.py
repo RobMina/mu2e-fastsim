@@ -42,6 +42,14 @@ W11 = Workflow(
         "stop_tag_energy_threshold": "S6: a counter is lit when that deposit reaches the rule's threshold in MeV: no "
                                      "light yield, attenuation along the bar, photo-statistics or electronics, and "
                                      "the counter's time is the muon's arrival at it",
+        "capture_products_library": "S6 (capture-rescore): a mu- nuclear capture lights the module with the "
+                                    "probability Geant4 (stopper/g4/mucap, ShieldingM, the stack alone in air, "
+                                    "every capture product transported) gives for captures in the stop's layer, at "
+                                    "the capture time plus an offset drawn from Geant4's pooled offsets; a counter "
+                                    "lights when its raw deposits reach the rule's threshold within the rule's "
+                                    "window (no quenching); no dependence on the stop's place within the layer "
+                                    "beyond the gun's population average, and no pulse from products later than 25 "
+                                    "us",
         "electron_air_to_envelope": "S3b: from the stopper to the tracker envelope the decay electron goes straight "
                                     "through air only, with the fluctuated electron loss of trkfastsim "
                                     "fieldsteps.electron_loss and no scattering: frames, supports and other material "
