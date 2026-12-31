@@ -997,6 +997,8 @@ def _unit(n, i):
 
 
 NO_INFO_REL = 1e-12          # information below this fraction of the largest diagonal counts as none
+COLLAPSE_MIN, COLLAPSE_FRAC = 8, 0.1   # a step that takes the information of more free parameters than this away is
+                                       # a collapse (a variance driven to zero), not a parameter losing its own
 NULL_REL = 1e-10             # free directions with an eigenvalue below this in the unit-diagonal metric: null (the
                              # information is accumulated in float64 for either likelihood dtype)
 
@@ -1152,7 +1154,9 @@ def scoring(prob, layout, x0, nom, *, V, dtype="float64", prior=None, max_iter=3
     """Fisher scoring from ``x0`` with steps orthogonal to ``V``; backtracking on the NLL. Returns dict x, nll,
     H (expected information at x), cov (its constrained inverse), n_iter, decrement, info_error (None, or the
     message of a non-finite information or step, or of an information not positive on the free parameters (a
-    negative decrement): scoring stops at the last accepted point), V (``V`` plus the unit
+    negative decrement, or of a step that takes the information of many free parameters away at once: a collapse,
+    as where a row's variance runs to zero and its information swamps the rest): scoring stops at the last accepted
+    point), V (``V`` plus the unit
     vectors of parameters whose information vanished on the way: :func:`no_information`; they are held from that
     iteration) and lost_information (their names), null_directions (the largest loadings of the free combinations
     without information, :func:`null_directions`, held from the iteration they are found)."""
@@ -1217,6 +1221,17 @@ def scoring(prob, layout, x0, nom, *, V, dtype="float64", prior=None, max_iter=3
         except FloatingPointError as err:
             info_error = str(err)
             log(f"# scoring: stopped at iteration {it}: {err}")
+            break
+        free = ~held_mask(V, layout.n) & ~no_information(H)
+        gone = np.flatnonzero(free & no_information(H1))
+        if len(gone) > max(COLLAPSE_MIN, COLLAPSE_FRAC * free.sum()):
+            # 100 KPP lines: one step took 471 of ~480 free parameters' information (relative to the largest diagonal)
+            # away; holding them all then passed as convergence. The step is refused instead
+            top = names[int(np.argmax(np.diag(H1)))] if np.all(np.isfinite(np.diag(H1))) else "non-finite"
+            info_error = (f"the step at iteration {it} takes the information of {len(gone)} of {int(free.sum())} free "
+                          f"parameters away (largest information there: {top}; a variance driven to zero?): "
+                          f"stopped at the last point; {', '.join(names[i] for i in gone[:6])}")
+            log(f"# scoring: {info_error}")
             break
         x, f, g, H = x + t * step, f1, g1, H1
         log(f"# scoring {it}: nll {f:.6f}, decrement {dec:.3g}, step {t:g}")
@@ -1313,7 +1328,7 @@ def fit_problem_rows(make_problem, layout, x0, nom, *, dtype="float64", prior=No
         untested = (~np.isfinite(var) | (var < 0)) & ~held_mask(V, layout.n)[LINEAR]
         sig = np.sqrt(np.where(untested, 0.0, np.clip(var, 0.0, None)))
         mv = np.abs(res["x"] - x)[LINEAR]
-        ok = sig > 0
+        ok = (sig > 0) & ~held_mask(V, layout.n)[LINEAR]   # a held parameter (rounding variance) tests nothing
         if untested.any():
             log(f"# warning: {int(untested.sum())} linearised parameters have a non-finite or negative variance: "
                 f"their moves are not tested")

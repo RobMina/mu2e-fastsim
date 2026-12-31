@@ -398,6 +398,27 @@ def test_scoring_stops_where_the_information_is_not_positive():
     assert np.array_equal(res["x"], np.zeros(n))
 
 
+def test_scoring_refuses_a_step_that_collapses_the_information():
+    """A step to a point where one parameter's information swamps the rest (a row variance run to zero: 100 KPP lines
+    lost 471 of ~480 parameters in one step, then every parameter was held and the fit passed as converged) is
+    refused: scoring stops at the last point with an ``info_error`` and holds nothing."""
+    layout = F.Layout(np.array([7]), np.array([0]))
+    n = layout.n
+    A = np.eye(n)
+    a = np.full(n, 0.1)
+
+    def evaluator(prob, layout, x, nom, dtype=None, prior=None, info=False):
+        d = x - a
+        H = A.copy()
+        if np.any(x):
+            H[0, 0] = 1e15                          # beyond NO_INFO_REL of every other diagonal
+        return (0.5 * d @ d, d, H) if info else (0.5 * d @ d, None, None)
+
+    res = F.scoring(None, layout, np.zeros(n), NOM, V=np.zeros((n, 0)), evaluator=evaluator, log=lambda *_: None)
+    assert res["info_error"] and "takes the information" in res["info_error"]
+    assert np.array_equal(res["x"], np.zeros(n)) and not res["lost_information"] and res["V"].shape[1] == 0
+
+
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
 def test_scoring_holds_a_combination_without_information(dtype):
     """Two parameters that each have information but whose difference has none (scaled 1e3 apart, as response
