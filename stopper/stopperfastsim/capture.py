@@ -33,7 +33,8 @@ from mu2efastsim import materials
 from . import tag as T
 
 MU_MINUS = 13
-EARLY_NS = 1e-3          # deposits earlier than the capture by more than this (the cascade's) are not counted
+EARLY_NS = 1e-3          # deposits earlier than the capture by more than this (the cascade's) are not counted;
+                         # cascade deposits that land after t_cap (a capture within ns of the stop) still count
 WORLD_PAD_MM = 1000.0
 LIB_VERSION = 2
 
@@ -107,12 +108,48 @@ def read_g4(base):
     return ev, dep, meta
 
 
+def _read_or_none(path):
+    try:
+        with open(path) as fh:
+            return fh.read().split()[0]
+    except (OSError, IndexError):
+        return None
+
+
+def check_runs(runs, held, geometry):
+    """Checks that g4mucap runs can be pooled into one library and tested against the held-out ones: every run's
+    .geo is `geometry` (geometry_text of the library's stack and rule), no run is given twice, no two runs share
+    (gun seed, task, Geant4 seed), and all share Geant4 physics, tmax_ns and g4mucap source (BASE.src). Returns
+    (physics, tmax_ns, source hash); raises ValueError."""
+    every = [os.path.realpath(b) for b in list(runs) + list(held)]
+    if len(set(every)) != len(every):
+        raise ValueError("a run is given twice (training and held-out runs must be distinct)")
+    keys, cfgs = {}, {}
+    for b in list(runs) + list(held):
+        with open(b + ".geo") as fh:
+            if fh.read() != geometry:
+                raise ValueError(f"{b}.geo: not the geometry of this stack and tag rule")
+        with open(b + "_gun.json") as fh:
+            gj = json.load(fh)
+        with open(b + ".json") as fh:
+            cfg = json.load(fh).get("config", {})
+        k = (gj.get("seed"), gj.get("task"), cfg.get("seed"))
+        if k in keys:
+            raise ValueError(f"{b} and {keys[k]}: same gun seed, task and Geant4 seed (identical events)")
+        keys[k] = b
+        cfgs[b] = (cfg.get("physics"), cfg.get("tmax_ns"), _read_or_none(b + ".src"))
+    if len(set(cfgs.values())) > 1:
+        raise ValueError(f"runs differ in Geant4 physics, tmax_ns or g4mucap source: {sorted(set(cfgs.values()), key=str)}")
+    return next(iter(cfgs.values())) if cfgs else (None, None, None)
+
+
 def _first_crossing(t, e, threshold, window):
-    """First time t_i (sorted t) at which sum of e over [t_i, t_i + window] >= threshold, else NaN; and the largest
-    such sum."""
+    """Threshold-crossing time: the first t_j (sorted t) at which the sum of e over [t_j - window, t_j] reaches
+    threshold, else NaN; and the largest such sum (the counter fires when it has collected the threshold, not at the
+    start of the window)."""
     c = np.r_[0.0, np.cumsum(e)]
-    j = np.searchsorted(t, t + window, side="right")
-    s = c[j] - c[:-1]
+    j0 = np.searchsorted(t, t - window, side="left")
+    s = c[1:] - c[j0]
     hit = np.flatnonzero(s >= threshold)
     return (float(t[hit[0]]) if len(hit) else np.nan), float(s.max()) if len(s) else 0.0
 
@@ -194,7 +231,10 @@ def p_pulse(lib):
 
 def heldout_test(lib, captures, min_n=20):
     """Per layer with >= min_n captures in both: z = (P_lib - P_held) / sqrt(var_lib + var_held) (binomial). Returns
-    dict rows (layer, n_lib, p_lib, n_held, p_held, z), chi2, ndf."""
+    dict rows (layer, n_lib, p_lib, n_held, p_held, z), chi2, ndf. Tests P(pulse) only, not the offset or pulse_edep
+    distributions that apply also draws."""
+    if int(min_n) < 1:
+        raise ValueError("min_n must be >= 1")
     held = build_library(captures, len(lib["n_capture"]))
     rows = []
     for j in range(len(lib["n_capture"])):
@@ -231,6 +271,13 @@ def apply(rows, stops, lib, rng, dtype="float64"):
     if not len(idx):
         return out
     layer = stops["layer"].to_numpy(int)[src[idx]]
+    lay_mat = lib["meta"].get("layer_materials")
+    if lay_mat is not None and "material" in stops:
+        smat = stops["material"].astype(str).to_numpy()[src[idx]]
+        lm = np.array(lay_mat + [None], object)[np.minimum(layer, len(lay_mat))]
+        if np.any(lm != smat):
+            bad = sorted({(int(j), str(m)) for j, m in zip(layer[lm != smat], smat[lm != smat])})
+            raise ValueError(f"capture library layers are not the stops' layers (layer, stop material): {bad[:5]}")
     p = p_pulse(lib)
     if np.any(layer >= len(p)) or np.any(np.isnan(p[np.minimum(layer, len(p) - 1)])):
         bad = sorted(set(layer[(layer >= len(p)) | np.isnan(p[np.minimum(layer, len(p) - 1)])].tolist()))

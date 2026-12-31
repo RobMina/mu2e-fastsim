@@ -46,10 +46,11 @@ W11 = Workflow(
                                     "probability Geant4 (stopper/g4/mucap, ShieldingM, the stack alone in air, every "
                                     "capture product transported) gives for captures in the stop's layer, at the "
                                     "capture time plus the offset of a pulsing Geant4 capture drawn in that layer; a "
-                                    "counter lights when its raw deposits reach the rule's threshold within the "
-                                    "rule's window (no quenching); no dependence on the stop's place within the layer"
-                                    " beyond the gun's population average, and no pulse from products later than 25 "
-                                    "us",
+                                    "counter lights when its deposits (raw by default, Birks-quenched with --energy "
+                                    "edep_q) collected over the rule's window reach the rule's threshold, at that "
+                                    "crossing time; no dependence on the stop's place within the layer beyond the "
+                                    "gun's population average, and no pulse from products later than g4mucap's "
+                                    "tmax_ns (default 25 us of global time after the stop)",
         "electron_air_to_envelope": "S3b: from the stopper to the tracker envelope the decay electron goes straight "
                                     "through air only, with the fluctuated electron loss of trkfastsim "
                                     "fieldsteps.electron_loss and no scattering: frames, supports and other material "
