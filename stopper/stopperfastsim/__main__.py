@@ -418,6 +418,47 @@ PULSE_COLS = ["src_row", "charge", "material", "role", "t", "tagged", "t_tag", "
               "pulse_edep", "pulse", "pulse_delay_ns"]
 
 
+def _stock_args(p):
+    p.add_argument("--stock-readout", metavar="LOOKUP_DIR",
+                   help="the delayed module pulse from the stock CRV readout (stockreadout: crvfastsim, R3 counters) "
+                        "with LookupTable_1045_1 and photonMap.root from LOOKUP_DIR")
+    p.add_argument("--stock-pulse", choices=("pulse", "coinc"), default="pulse",
+                   help="stock readout: the module pulse is the first reco pulse (default) or coincidence cluster")
+    p.add_argument("--offline-model", default="v13_52_00", help="stock readout: crvfastsim stock model")
+    p.add_argument("--readout-seed", type=int, default=1, help="stock readout: seed stream")
+
+
+def _stock_readout(a, sw, rule):
+    if not getattr(a, "stock_readout", None):
+        return None
+    from . import stockreadout as SR
+    return SR.make(sw, rule, lookup_dir=a.stock_readout, offline_model=a.offline_model)
+
+
+STOCK_COLS = ["ecut_pulse", "ecut_pulse_delay_ns", "stock_pulse_delay_ns", "stock_pulse_pe", "stock_coinc",
+              "stock_coinc_delay_ns", "stock_n_pulses"]
+
+
+def _stock_columns(p, res, reading):
+    """With the stock readout: the energy-cut pulse kept as ecut_*, the stock module pulse (`reading`: "pulse" or
+    "coinc") in pulse / pulse_delay_ns (the decay's delay plus the readout's), both readings' columns alongside."""
+    import pandas as pd
+    tagged = (pd.array(p["tagged"], dtype="boolean").fillna(False).to_numpy(bool)
+              & np.isfinite(p["t_tag"].to_numpy(float)))
+    base = p["t"].to_numpy(float) + p["decay_dt"].to_numpy(float) - p["t_tag"].to_numpy(float)
+    r = res.set_index("stop").reindex(np.arange(len(p)))
+    p["ecut_pulse"], p["ecut_pulse_delay_ns"] = p["pulse"], p["pulse_delay_ns"]
+    sp, sc = r["pulse"].fillna(False).to_numpy(bool), r["coinc"].fillna(False).to_numpy(bool)
+    p["stock_pulse_delay_ns"] = np.where(sp & tagged, base + r["pulse_dt_ns"].to_numpy(float), np.nan)
+    p["stock_pulse_pe"] = r["pulse_pe"].to_numpy(float)
+    p["stock_coinc"] = sc
+    p["stock_coinc_delay_ns"] = np.where(sc & tagged, base + r["coinc_dt_ns"].to_numpy(float), np.nan)
+    p["stock_n_pulses"] = r["n_pulses"].fillna(0).to_numpy(np.int64)
+    p["pulse"] = sp if reading == "pulse" else sc
+    p["pulse_delay_ns"] = p["stock_pulse_delay_ns"] if reading == "pulse" else p["stock_coinc_delay_ns"]
+    return p
+
+
 def cmd_pulses(a):
     """S2 (decays thrown again), S3a and the delayed module pulse (tag.delayed_pulses) at the tagged stops of
     `tagged`: every tagged stop of rows [first, first + n) thrown `repeat` times (decays given a stop are independent;
@@ -443,6 +484,9 @@ def cmd_pulses(a):
     sw, ew = S.StopperWorld(stack), EL.ElectronWorld(stack)
     stops = pd.read_parquet(a.stops)
     rng = np.random.default_rng([int(a.seed), int(a.chunk), int(a.first), 17])
+    ro = _stock_readout(a, sw, rule)
+    rrng = np.random.default_rng([int(a.readout_seed), int(a.chunk), int(a.first), 29])
+    cols = PULSE_COLS + (STOCK_COLS if ro is not None else [])
     out, counts = [], dict(decays=0, electrons=0, pulses=0)
     for r in range(int(a.repeat)):
         picks = CH.sample_stops(stops, "each", rng, n=a.n, chunk=int(a.chunk) * 1000 + r, first=a.first)
@@ -454,16 +498,26 @@ def cmd_pulses(a):
                    if res is not None
                    else pd.DataFrame(columns=["stop", "cid", "role", "edep"]))
             p = T.delayed_pulses(d, dep, rule)
+            if ro is not None:
+                from . import readout as RO
+                from . import stockreadout as SR
+                st = (RO.electron_steps(sw, rule, res, el["stop"].to_numpy(), el["pdg"].to_numpy(),
+                                        locate=ew.world.locate)
+                      if res is not None else pd.DataFrame(columns=RO.STEP_COLS))
+                p = _stock_columns(p, SR.module_pulses(st, ro, rrng, stops=np.arange(len(p))), a.stock_pulse)
             counts["decays"] += len(p)
             counts["electrons"] += len(el)
             counts["pulses"] += int(p["pulse"].sum())
-            out.append(p[KEY + PULSE_COLS])
-    rows = pd.concat(out, ignore_index=True) if out else pd.DataFrame(columns=KEY + PULSE_COLS)
+            out.append(p[KEY + cols])
+    rows = pd.concat(out, ignore_index=True) if out else pd.DataFrame(columns=KEY + cols)
     rows.to_parquet(a.out)
     summary = dict(name=a.name, stops=os.path.abspath(a.stops), stops_rows=len(stops), first=a.first, n=a.n,
                    repeat=a.repeat, chunk=a.chunk, seed=a.seed,
                    tag_rule=dict(roles=list(rule.roles), threshold_mev=rule.threshold_mev,
                                  bar_width_mm=rule.bar_width_mm),
+                   stock_readout=(dict(lookup_dir=os.path.abspath(a.stock_readout), pulse=a.stock_pulse,
+                                       offline_model=a.offline_model, readout_seed=a.readout_seed)
+                                  if ro is not None else None),
                    counts=counts, wall_seconds=time.perf_counter() - t_start)
     with open(a.summary, "w") as fh:
         json.dump(summary, fh, indent=1, default=float)
@@ -572,6 +626,11 @@ def cmd_capture_library(a):
     n_layers = len(stack.layers)
 
     geo = CP.geometry_text(stack, rule)
+    if (a.energy == "stock") != bool(a.stock_readout):
+        raise SystemExit("--energy stock and --stock-readout go together")
+    ro = _stock_readout(a, sw, rule)
+    rrng = np.random.default_rng([int(a.readout_seed), 31])
+    from . import stockreadout as SR
     try:
         physics, tmax_ns, src = CP.check_runs(list(a.runs), list(a.held or []), geo)
     except ValueError as err:
@@ -585,7 +644,11 @@ def cmd_capture_library(a):
             g4.add(meta.get("geant4", "?"))
             for k, v in meta.get("kinds", {}).items():
                 kinds[k] = kinds.get(k, 0) + int(v)
-            caps.append(CP.capture_pulses(ev, dep, sw, rule, energy=a.energy).assign(run=os.path.basename(b)))
+            if a.energy == "stock":
+                c1 = SR.capture_pulses(ev, b + "_steps.csv", sw, rule, ro, rrng, reading=a.stock_pulse)
+            else:
+                c1 = CP.capture_pulses(ev, dep, sw, rule, energy=a.energy)
+            caps.append(c1.assign(run=os.path.basename(b)))
             prods.append(ev[ev["kind"] == 1])
         c = pd.concat(caps, ignore_index=True)
         p = pd.concat(prods, ignore_index=True)
@@ -596,7 +659,10 @@ def cmd_capture_library(a):
     train, k_tr, g4_tr, prod_tr = captures(a.runs)
     rule_d = dict(roles=list(rule.roles), threshold_mev=rule.threshold_mev, window_ns=rule.window_ns,
                   bar_width_mm=rule.bar_width_mm)
+    stock = (dict(lookup_dir=os.path.abspath(a.stock_readout), pulse=a.stock_pulse, offline_model=a.offline_model,
+                  readout_seed=a.readout_seed) if ro is not None else None)
     lib = CP.build_library(train, n_layers, meta=dict(runs=[os.path.abspath(b) for b in a.runs], energy=a.energy,
+                                                       stock_readout=stock,
                                                        rule=rule_d, geant4=g4_tr, plan=os.path.abspath(a.plan),
                                                        name=a.name, physics=physics, tmax_ns=tmax_ns, g4mucap_src=src,
                                                        layer_materials=[l.material for l in stack.layers]))
@@ -769,6 +835,7 @@ def main(argv=None):
     u.add_argument("--batch", type=int, default=5000,
                    help="decays per S3a pass (S2 draws its random numbers per batch: keep it fixed to reproduce a run)")
     u.add_argument("--gdml")
+    _stock_args(u)
     u.add_argument("--out", required=True, help="one row per decay at a tagged stop (parquet)")
     u.add_argument("--summary", required=True, help="JSON summary")
     u.set_defaults(fn=cmd_pulses)
@@ -791,7 +858,10 @@ def main(argv=None):
     cl.add_argument("--gdml")
     cl.add_argument("--runs", nargs="+", required=True, help="g4mucap output bases (with their capture-gun files)")
     cl.add_argument("--held", nargs="*", default=[], help="held-out g4mucap output bases")
-    cl.add_argument("--energy", choices=("edep", "edep_q"), default="edep", help="raw or Birks-quenched deposits")
+    cl.add_argument("--energy", choices=("edep", "edep_q", "stock"), default="edep",
+                    help="raw or Birks-quenched deposits against the rule's threshold, or the stock CRV readout of "
+                         "g4mucap's steps (steps=1; --stock-readout)")
+    _stock_args(cl)
     cl.add_argument("--min-n", type=_positive_int, default=20, help="held-out test: least captures per layer in both")
     cl.add_argument("--captures-out", help="also write the training captures (parquet)")
     cl.add_argument("--out", required=True, help="library (npz)")
