@@ -54,6 +54,10 @@ paths whose fill semantics have been checked against source. See `docs/valhist-c
 `crvfastsim/validation/pilot.py` records hashes and certifies the complete event population from highest-cycle output trees.
 `audit_pilot.sh` compares original pilot/reference shards. `crvfastsim/validation/paired_rates.py` estimates conditional event-paired
 rate errors when both inputs retain all event rows; it rejects mismatched or duplicate event populations.
+Each arm may be a glob of dump files. On a filtered reference (the PrimaryFilter CRV term) pass `--gen-muon TABLES`
+(the CrvStep tables' `dump/gen`): both arms keep only the events with a CRY muon, and the muon-less events, which
+the filter kept only because a non-muon shower reached the CRV (tier 1b samples that shower unconditionally), are
+reported apart.
 The executed shard-11 result and remaining gates are in `docs/valhist-dqm-pilot.md` (branch `park/tier1b-library`). No blanket DQM pass is implied.
 
 ## Historical campaign paths

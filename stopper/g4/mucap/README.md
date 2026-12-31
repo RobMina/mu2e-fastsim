@@ -1,0 +1,15 @@
+# g4mucap: Geant4 capture response for W11
+
+Geant4 11.3.2 reference for the module pulse after a mu- nuclear capture in the stopper (`stopperfastsim.capture`).
+mu- start at rest at stop points drawn from tagged stops; the physics list (default `ShieldingM`) decides bound decay
+or nuclear capture; after a capture every product is transported (tracks killed after `tmax_ns`, neutrinos at birth)
+and every energy deposit in the counter boxes is written with its time and the bar coordinate.
+
+1. `python -m stopperfastsim capture-gun --plan P --name STACK --stops TAGGED.parquet --n G4_Al=N1 --n G4_POLYSTYRENE=N2 --seed S --task K --out-base BASE`
+2. `run_g4.sbatch WORK stopper/g4/mucap G4_SIF BASE SEED` (builds `g4mucap` in WORK/build on first use)
+3. `python -m stopperfastsim capture-library --plan P --name STACK --runs BASE... --held BASE... --out lib.npz --summary lib.json`
+4. `python -m stopperfastsim capture-rescore --pulses 'PULSES*.parquet' --stops TAGGED.parquet --library lib.npz --out-dir OUT --summary OUT.json`
+
+The geometry is the stack's boxes in its own frame (axis-aligned; Geant4's y is the bar coordinate v), alone in air.
+The library holds, per layer, the captures, those that lit a counter of the tag rule (raw deposit >= the threshold
+within the rule's window, bars of `bar_width_mm`), and the pulse times after the capture.

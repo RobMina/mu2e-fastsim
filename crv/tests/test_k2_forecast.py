@@ -189,6 +189,87 @@ def test_traced_forward_local_derivatives(setup, chunk):
         np.testing.assert_allclose(jac[:, :, j], fd, rtol=2e-4, atol=2e-6, err_msg=f"chord input {j}")
 
 
+def _tangent_tables(L, h, dlog, dq):
+    """``L`` with the scintillation table moved by h along (dlog, dq): probabilities x (1 + h dlog), float delay weights
+    pmf0 + h dq (pmf0 the normalised stock weights; rows of dq sum to 0), the table ExpectedTable.tangent describes."""
+    import dataclasses
+    T = L.tables["scint"]
+    w0 = T.delays.astype(np.float64)
+    pmf0 = w0 / w0.sum(1, keepdims=True)
+    w = pmf0 + h * dq
+    new = dataclasses.replace(T, prob=np.asarray(T.prob, np.float64) * (1 + h * dlog), delays=w, delay_sum=w.sum(1))
+    return dataclasses.replace(L, tables={**L.tables, "scint": new})
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_table_tangents(setup, chunk, dtype):
+    """ChordForward(table_tangents=...): without them the forward is the default one (values and jac); with them the
+    values are unchanged (the tangents enter at eps = 0), the first N_LOCAL + 2 columns agree and each extra column
+    is the derivative along its table tangent: central differences of forwards on tables moved along it (float64;
+    a yield tangent and a delay-shape tangent of the scintillation table; the latter also with boundary="fractional",
+    the K2 fit's mode)."""
+    s, c = setup, chunk
+    L = s["tables"]["synth"]
+    rng = np.random.default_rng(7)
+    N, D = L.tables["scint"].delays.shape
+    dlog = rng.uniform(-1, 1, N)
+    m = L.tables["scint"].delays > 0                    # a delay-shape change inside each bin's support, rows sum 0
+    dq = rng.normal(size=(N, D)) * m
+    dq = 1e-2 * (dq - m * dq.sum(1, keepdims=True) / m.sum(1, keepdims=True))
+    et = EJ.ExpectedTable(L, dtype)
+    tans = [et.tangent("scint", dlog), et.tangent("scint", None, dq),
+            et.tangent("ckscint", rng.uniform(-1, 1, len(L.tables["ckscint"].prob)))]
+
+    def run(tables=None, tt=None, boundary=True):
+        fwd = K.ChordForward(s["geom"], s["cfg"], s["scfg"], tables or s["tables"], s["pmap"], dtype=dtype,
+                             table_tangents=tt, boundary=boundary)
+        ca = fwd.chunk_arrays(c["steps"], c["pdg"], c["event"])
+        return fwd.evaluate(ca, c["loc"])
+    v0, j0 = run()
+    vn, jn = run(tt=None)
+    np.testing.assert_array_equal(vn, v0)
+    np.testing.assert_array_equal(jn, j0)
+    vt, jt = run(tt=(("a", "b", "c"), {"synth": tans}))
+    assert j0.shape[2] == K.N_LOCAL + 2 and jt.shape == j0.shape[:2] + (K.N_LOCAL + 5,)
+    tol = 1e-12 if dtype == "float64" else 1e-5
+    np.testing.assert_allclose(vt, v0, rtol=tol, atol=tol)
+    np.testing.assert_allclose(jt[:, :, :K.N_LOCAL + 2], j0, rtol=tol, atol=tol * np.abs(j0).max())
+    assert np.all(np.isfinite(jt)) and np.abs(jt[:, 0, K.N_LOCAL + 2]).max() > 0
+    # tangents with their zero leaves as None (as k4_optical.table_tangents gives them): the same forward
+    sparse = [jax.tree_util.tree_map(lambda a: a if np.any(np.asarray(a)) else None, t) for t in tans]
+    assert any(v is None for v in jax.tree_util.tree_leaves(sparse[0], is_leaf=lambda x: x is None))
+    vs, js = run(tt=(("a", "b", "c"), {"synth": sparse}))
+    np.testing.assert_allclose(vs, vt, rtol=tol, atol=tol)
+    np.testing.assert_allclose(js, jt, rtol=tol, atol=tol * np.abs(jt).max())
+    # the K2 fit's boundary mode: the tangents leave its values and first columns alike
+    vf, jf = run(boundary="fractional")
+    vft, jft = run(tt=(("a", "b", "c"), {"synth": tans}), boundary="fractional")
+    np.testing.assert_allclose(vft, vf, rtol=tol, atol=tol)
+    np.testing.assert_allclose(jft[:, :, :K.N_LOCAL + 2], jf, rtol=tol, atol=tol * np.abs(jf).max())
+    assert np.all(np.isfinite(jft)) and np.abs(jft[:, 0, K.N_LOCAL + 2]).max() > 0
+    with pytest.raises(ValueError):
+        K.ChordForward(s["geom"], s["cfg"], s["scfg"], s["tables"], s["pmap"], table_tangents=(("a",), {"synth": tans}))
+    if dtype != "float64":
+        return
+    for i, (dl, d_) in enumerate(((dlog, np.zeros_like(dq)), (np.zeros(N), dq))):
+        h = 1e-4
+        vu, _ = run({"synth": _tangent_tables(L, h, dl, d_)})
+        vd, _ = run({"synth": _tangent_tables(L, -h, dl, d_)})
+        fd = (vu - vd) / (2 * h)
+        col = jt[:, :, K.N_LOCAL + 2 + i]
+        np.testing.assert_allclose(col, fd, rtol=1e-4, atol=1e-6 * max(1.0, np.abs(fd).max()), err_msg=f"tangent {i}")
+        assert np.abs(fd).max() > 0
+    # the delay-shape tangent again in the K2 fit's boundary mode
+    h = 1e-4
+    vu, _ = run({"synth": _tangent_tables(L, h, np.zeros(N), dq)}, boundary="fractional")
+    vd, _ = run({"synth": _tangent_tables(L, -h, np.zeros(N), dq)}, boundary="fractional")
+    fd = (vu - vd) / (2 * h)
+    np.testing.assert_allclose(jft[:, :, K.N_LOCAL + 3], fd, rtol=1e-4, atol=1e-6 * max(1.0, np.abs(fd).max()),
+                               err_msg="delay-shape tangent, fractional boundary")
+    assert np.abs(fd).max() > 0
+
+
 def _chunks(s, seeds=(31, 32, 33), n=(14, 9, 20)):
     """Host chunks of different sizes (rows per table key, slots, substep capacity differ)."""
     out = []
@@ -291,6 +372,32 @@ def test_cosmic_partial_padding_changes_nothing(partials, dtype):
     assert a["n_rows"] == b["n_rows"] and a["n_crossings"] == b["n_crossings"]
     for k in ("H_gg", "H_gb", "H_bb"):
         np.testing.assert_allclose(a[k], b[k], rtol=rtol, atol=rtol * np.abs(b[k]).max(), err_msg=k)
+
+
+@pytest.mark.slow
+def test_cosmic_partial_table_tangent_columns(setup, partials):
+    """cosmic_partial(table_tangents=...): the tangent names follow the global names; the information of the other
+    parameters is that of the run without them; the tangent columns are filled; smearing is refused."""
+    s = setup
+    nom, out = partials
+    L = s["tables"]["synth"]
+    et = EJ.ExpectedTable(L, "float64")
+    rng = np.random.default_rng(8)
+    tans = [et.tangent("scint", rng.uniform(-1, 1, len(L.tables["scint"].prob)))]
+    tt = (("opt.A.x",), {"synth": tans})
+    pt = K.cosmic_partial(_lines(s["geom"], 24, seed=21), s["geom"], s["cfg"], s["scfg"], s["tables"], s["pmap"], nom,
+                          detector_z0_mm=0.0, dtype="float64", chunk_steps=32, table_tangents=tt,
+                          log=lambda *_: None)
+    ref = out["float64"]
+    P = len(ref["names"])
+    assert pt["names"] == ref["names"] + ["opt.A.x"]
+    np.testing.assert_allclose(pt["H_gg"][:P, :P], ref["H_gg"], rtol=1e-10, atol=1e-10 * np.abs(ref["H_gg"]).max())
+    np.testing.assert_allclose(pt["H_gb"][:, :P], ref["H_gb"], rtol=1e-10, atol=1e-10 * np.abs(ref["H_gb"]).max())
+    assert pt["H_gg"][P, P] > 0 and np.all(np.isfinite(pt["H_gg"]))
+    from crvfastsim.objective.k2_smear import Smear
+    with pytest.raises(NotImplementedError):
+        K.cosmic_partial(_lines(s["geom"], 4, seed=21), s["geom"], s["cfg"], s["scfg"], s["tables"], s["pmap"], nom,
+                         detector_z0_mm=0.0, smear=Smear(1.0), table_tangents=tt, log=lambda *_: None)
 
 
 @pytest.mark.slow

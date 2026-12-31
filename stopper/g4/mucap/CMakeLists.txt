@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.16)
+project(g4mucap CXX)
+find_package(Geant4 REQUIRED)
+add_executable(g4mucap mucap.cc)
+target_compile_features(g4mucap PRIVATE cxx_std_17)
+target_link_libraries(g4mucap PRIVATE ${Geant4_LIBRARIES})
+target_include_directories(g4mucap PRIVATE ${Geant4_INCLUDE_DIRS})

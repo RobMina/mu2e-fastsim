@@ -119,6 +119,15 @@ def test_sector_type_activity_matches_numpy(dtype):
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
+def test_local_activity_matches_numpy(dtype):
+    cfg = S.SurrogateConfig(delay_ns=DELAY, activity_quantiles=(0.5,), local_activity_quantiles=(0.5,), min_group=2)
+    lib = _library(cfg, 4, n=60, per_sector=(3, 6), busy_sector=6)
+    assert {"key_l1", "key_l2"} <= set(lib)
+    steps, timing, _ = _grid(*_sample(120, 31, per_sector=(3, 6), busy_sector=6))
+    _compare(lib, steps, timing, dtype, u=32)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
 def test_min_group_fallback_matches_numpy(dtype):
     lib = _library(S.SurrogateConfig(delay_ns=DELAY, activity_quantiles=(0.5,), min_group=10**9), 3)
     steps, timing, _ = _grid(*_sample(50, 11))

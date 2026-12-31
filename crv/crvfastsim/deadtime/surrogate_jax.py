@@ -15,7 +15,8 @@ microbunches each, the library resident on the device:
   same function), as ``surrogate._features`` / ``_context`` / ``_classes`` compute them for the pairs with steps. The
   activity edges compare as their ceilings (exact for integer counts in either float); with ``activity_scope``
   "sector_type" the onset cells are summed per (microbunch, sector type) and each unit compares with its type's
-  edges.
+  edges; the local activity class (``local_activity_quantiles``) sums them per (microbunch, sector type) the same
+  way and is the minor digit of the activity class.
 - Lookup: per level (finest first) ``searchsorted`` in the level's sorted unique keys; a cell resolves at the first
   level holding its key with at least ``min_group`` entries (any count at the coarse level) and draws entry
   ``order[first + floor(uniform * count)]``.
@@ -100,8 +101,9 @@ class DeviceSurrogate:
         self.cfg = cfg = S._config(lib["config"])
         self.nb, self.nl, self.nu = S._bins(cfg), int(units.n_layers), int(units.n)
         self._agrp, self._nagrp = S._agroup(cfg, units)
+        self._atype, self._natype = np.asarray(units.atype, np.int64), int(units.n_atypes)
         groups = S._groups(lib)
-        nlev = 2 + (S._nact(cfg) > 1) + (S._nctx(cfg) > 1)
+        nlev = 2 + (S._nact(cfg) > 1) + (S._nctx(cfg) > 1) + (S._nlact(cfg) > 1)
         if len(groups) != nlev:
             raise ValueError("library key levels do not match its config")
         levels, self._need, self._ordered = [], [], []
@@ -154,6 +156,9 @@ class DeviceSurrogate:
                      if cfg.activity_edges is not None else None)
         need, ordered, level_index = list(self._need), list(self._ordered), list(self._level_index)
         agrp, ng = np.asarray(self._agrp, np.int64), int(self._nagrp)
+        lact_edges = (np.ceil(np.asarray(cfg.local_activity_edges, float)).astype(np.int64)
+                      if cfg.local_activity_edges is not None else None)
+        atype, nt, nlc = self._atype, self._natype, S._nlact(cfg)
 
         def run(steps, timing, lib, rand, draw0):
             ev, bar, t0, ed = steps["event"], steps["bar"], steps["t0"], steps["edep"]
@@ -201,6 +206,11 @@ class DeviceSurrogate:
                 per_unit = onset.reshape(U, nu, nb).sum(2)
                 per_grp = jnp.zeros((U, ng), jnp.int64).at[:, agrp].add(per_unit)
                 ac = (jnp.asarray(act_edges)[agrp][None] <= per_grp[:, agrp][..., None]).sum(-1).astype(jnp.int64)
+            if lact_edges is not None:                     # per (microbunch, sector type), the minor digit
+                per_unit = onset.reshape(U, nu, nb).sum(2)
+                per_type = jnp.zeros((U, nt), jnp.int64).at[:, atype].add(per_unit)
+                lc = (jnp.asarray(lact_edges)[atype][None] <= per_type[:, atype][..., None]).sum(-1).astype(jnp.int64)
+                ac = ac * nlc + lc
             # flat cells in (microbunch, unit, bin) order: surrogate.apply's order
             flat = jnp.arange(M, dtype=jnp.int64)
             unit = (flat // nb) % nu
