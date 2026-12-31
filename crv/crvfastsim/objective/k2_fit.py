@@ -160,19 +160,22 @@ def row_geometry(dtheta, module):
 
 R_MIN_MM = 0.5                        # smallest half-extent of a chord across its bar (the edge floor of k2_smear)
 F_MIN = 1e-4                          # clip fraction of a chord outside its bar: log PE 9.2 below the lit chord
-Q_FLOOR = float(np.log(1e-3))         # log PE of a chord with no light (the forward gives log 0 as about -708)
+Q_UNLIT = float(np.log(1e-3))         # log PE of a chord with no light (the forward gives log 0: about -708 in
+                                      # float64, -87 in float32); not k2_smear.Q_FLOOR
 
 
 def floor_unlit(out):
     """Treat forward jobs without light as unlit, as ``clip_fraction`` treats a chord outside its bar: log PE floored at
-    ``Q_FLOOR`` (an expected 0.001 PE, far below any threshold) with zero derivatives. Without it the row model's
+    ``Q_UNLIT`` (an expected 0.001 PE, far below any threshold) with zero derivatives. Without it the row model's
     excess-noise term exp(-m) overflows (real lines graze bar corners in the marginal's offset nodes; the closure
-    fixtures never did). ``out``: the dict of :meth:`Forward.jobs`, changed in place and returned."""
-    low = out["q"] < Q_FLOOR
+    fixtures never did). The exact-length terms (``kq``, ``bq``, ``bt``, when present) are zeroed too, so a floored row
+    stays at the floor. ``out``: the dict of :meth:`Forward.jobs`, changed in place and returned."""
+    low = out["q"] < Q_UNLIT
     if low.any():
-        out["q"][low] = Q_FLOOR
-        for k in ("Dq", "dqb"):
-            out[k][low] = 0
+        out["q"][low] = Q_UNLIT
+        for k in ("Dq", "dqb", "kq", "bq", "bt"):
+            if k in out:
+                out[k][low] = 0
     return out
 
 
