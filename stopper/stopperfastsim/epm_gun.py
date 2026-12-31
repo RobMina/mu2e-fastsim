@@ -4,7 +4,9 @@ The W7 library (calofastsim.showers.entrants) holds conversion-electron entrants
 cannot cluster decay positrons and gives 10-53 MeV electrons ~100 MeV donor showers. This gun feeds an Offline
 Mu2eG4 job (EventGenerator fromG4BLFile) whose CaloLibraryDumper export builds a library for those entrants.
 
-One e- or e+ per event (positron fraction `positron_fraction`), kinetic energy uniform over `t_range` MeV, entering a
+One e-, e+ or photon per event (a photon with probability `photon_fraction`, else e+ with probability
+`positron_fraction`; photons for S5's stopper photons, calo_entry.photon_entrants), kinetic energy uniform over
+`t_range` MeV, entering a
 disk (half each) at S5's own faces (`calo_entry.disk_geometry`, so the gun and S5 agree on where the faces are):
 - front face, a fraction 1 - `inner_fraction`: radius uniform in area between the envelope's inner and outer radius
   on the front virtual detector's plane, cosine to the disk axis uniform over [`cos_min`, 1], azimuth uniform;
@@ -34,16 +36,17 @@ from . import calo_entry as CE
 ME = CE.ME
 
 
-def draw(geo, n, rng, *, t_range=(5.0, 60.0), inner_fraction=0.3, cos_min=0.2, lead_mm=20.0, positron_fraction=0.5):
+def draw(geo, n, rng, *, t_range=(5.0, 60.0), inner_fraction=0.3, cos_min=0.2, lead_mm=20.0, positron_fraction=0.5,
+         photon_fraction=0.0):
     """n gun particles at the disks of `geo` (calo_entry.disk_geometry). Returns a dict of arrays: pdg, disk (id),
     face (entrants.FRONT / INNER), T (MeV), entry and start positions and unit directions in the Mu2e frame (N,3),
     the entry in the disk frame (N,3), cosine (to the axis on the front face, outward on the inner edge) and the
-    momentum (N,3, MeV/c)."""
+    momentum (N,3, MeV/c). photon_fraction 0 draws exactly as before photons were added (they are drawn last)."""
     from calofastsim.showers import entrants as E
     lo, hi = (float(v) for v in t_range)
     n = int(n)
     if n < 1 or not (0 < lo < hi) or not (0 <= inner_fraction <= 1) or not (0 < cos_min < 1) or lead_mm < 0 \
-            or not (0 <= positron_fraction <= 1):
+            or not (0 <= positron_fraction <= 1) or not (0 <= photon_fraction <= 1):
         raise ValueError("need n >= 1, 0 < t_min < t_max, fractions in [0, 1], 0 < cos_min < 1 and lead_mm >= 0")
     edge = np.array([CE.inner_edge_range(geo, j) for j in range(len(geo.ids))])
     if inner_fraction > 0:
@@ -77,7 +80,9 @@ def draw(geo, n, rng, *, t_range=(5.0, 60.0), inner_fraction=0.3, cos_min=0.2, l
     entry = geo.origin[k] + np.einsum("nij,nj->ni", rot, local_entry)
     direction = np.einsum("nij,nj->ni", rot, local_dir)
     start = entry - direction * (lead_mm / cosine)[:, None]
-    p = np.sqrt(T * (T + 2 * ME))
+    if photon_fraction > 0:
+        pdg = np.where(rng.random(n) < photon_fraction, CE.PHOTON, pdg)
+    p = np.sqrt(T * (T + 2 * CE.mass(pdg)))
     return dict(pdg=pdg, disk=geo.ids[k], face=face, T=T, cosine=cosine, entry=entry, start=start,
                 direction=direction, local_entry=local_entry, momentum=direction * p[:, None])
 
@@ -113,7 +118,7 @@ def summary(g):
     from calofastsim.showers import entrants as E
     out = dict(particles=int(len(g["pdg"])), T_min=float(g["T"].min()), T_max=float(g["T"].max()),
                cos_min=float(g["cosine"].min()))
-    for sp, code in (("e-", 11), ("e+", -11)):
+    for sp, code in (("e-", 11), ("e+", -11), ("gamma", CE.PHOTON)):
         for d in np.unique(g["disk"]):
             for f in (E.FRONT, E.INNER):
                 out[f"{sp}_disk{int(d)}_{E.FACE_NAMES[f]}"] = int(((g["pdg"] == code) & (g["disk"] == d) &

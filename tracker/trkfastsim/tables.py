@@ -24,6 +24,13 @@ def good_steps(sgs):
     return (sgs.eion > FILTER_MIN_STEP_EION) & (p > FILTER_MIN_MOM) & (p < FILTER_MAX_MOM)
 
 
+def crv_term_pass(steps):
+    """Mask of CrvSteps that count for the PrimaryFilter CRV term (DetectorStepFilter: visible edep and the start
+    momentum window, any PDG, no time cut). Compared in float64, as the C++ promotes the float branches."""
+    p = np.sqrt(steps.px0.astype("float64") ** 2 + steps.py0.astype("float64") ** 2 + steps.pz0.astype("float64") ** 2)
+    return (steps.edep.astype("float64") > FILTER_MIN_CRV_EDEP) & (p > FILTER_MIN_MOM) & (p < FILTER_MAX_MOM)
+
+
 def trk_filter(sgs):
     """Per event: max good-step count of any one SimParticle and the tracker-term decision (DataFrame indexed by KEY)."""
     n = sgs[good_steps(sgs)].groupby(KEY + ["sp"]).size().groupby(KEY).max().rename("nmax")

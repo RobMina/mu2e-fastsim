@@ -60,18 +60,23 @@ def _photon_pieces(steps, pdg, geom, cfg, device_tables, deviation, rng, key, ca
             for n in photons_jax.ROW_KEYS:
                 chunk[n] = jnp.asarray(np.pad(photons_jax._row(rows, n)[a:b], (0, pad)))
             chunk["nsub"] = jnp.asarray(np.pad(nsub[a:b], (0, pad)))
-            ns = int(nsub[a:b].sum())
+            stride = getattr(dt, "stride", 1)
+            ns = int(photons_jax.kernel_substeps(nsub[a:b], stride).sum())
             SB = bucket(ns, photons_jax.MIN_BUCKET)
-            SB = SB if caps is None else caps.size("photon_substeps", ns, SB)
+            SB = SB if caps is None else caps.size("photon_substeps", ns, SB)   # kernel-A substeps (1/stride of them
+            # with photon_substeps): a capacity recorded at one stride over-sizes (or refits) at another
             k, ka, kb = jax.random.split(k, 3)
-            narr, gbin, t, ri = photons_jax._kernel_a(chunk, ka, dt.edges, dt.prob, SB, dt.nb, dt.const, dt.offsets)
+            narr, gbin, t, ri = photons_jax._kernel_a(chunk, ka, dt.edges, dt.prob, SB, dt.nb, dt.const, dt.offsets,
+                                                      dtype=dt.dtype, stride=stride)
             total = int(narr.sum())
             if total == 0:
                 continue
             AB = bucket(total, photons_jax.MIN_BUCKET)
             if caps is not None:
                 AB = caps.size("photon_arrivals", total, AB)
-            tt, rr, _ = photons_jax._kernel_b(narr, gbin, t, ri, kb, dt.cum, dt.dsum, AB)
+            tt, rr, _ = photons_jax._kernel_b(narr, gbin, t, ri, kb, dt.cum, dt.dsum, AB, dtype=dt.dtype)
+            if tt.dtype != dprec.FLOAT:   # float32 photon tables in a float64 chain (photon_float): widen
+                tt = tt.astype(dprec.FLOAT)
             s, c = _take_rows(step_d, chan_d, rr, a)
             pieces.append((s, c, tt, total))
     return pieces

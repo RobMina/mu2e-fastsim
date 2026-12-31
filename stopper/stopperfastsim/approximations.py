@@ -20,8 +20,8 @@ W11 = Workflow(
                              "5 mm; the rest are counted as stopped_air and dropped)",
         "muon_at_rest": "hepsimkernels.mustop as Geant4 11.3.2 (G4MuonDecayChannel; G4MuonMinusCapture with "
                         "G4MuonMinusBoundDecay, G4EmCaptureCascade's K level and G4ElementSelector): no cascade "
-                        "X-rays or Auger electrons, no neutrinos, no nuclear-capture products; nuclear mass A u in "
-                        "the bound-decay rate",
+                        "X-rays or Auger electrons, no neutrinos, no nuclear-capture products (S6's "
+                        "capture_products_library adds their module pulse); nuclear mass A u in the bound-decay rate",
         "stop_time": "the stop time is the generated time plus the flight time to the stage-C plane integrated over "
                      "the world bands, plus the path from the plane to the stop at the muon's speed at the plane (the "
                      "slow last centimetres, under a nanosecond, are not resolved)",
@@ -29,6 +29,12 @@ W11 = Workflow(
                                  "is deposited in the stopper piece (or the air) where it is made",
         "electron_photons_listed": "S3a: bremsstrahlung and annihilation photons are listed (energy, position, "
                                    "direction), not transported: no Compton or pair deposits in the stopper",
+        "photons_uncollided_to_calo": "S5: S3a photons of at least 1 MeV go straight to their first disk entry if "
+                                      "they leave the stopper's padded box and cross the air uncollided (conversion "
+                                      "+ Compton, gammasec option 0; photoelectric and Rayleigh not counted); one "
+                                      "that interacts is dropped with its scattered photon and pair, the tracker "
+                                      "and its supports are not in the way, and its time is the decay time plus the "
+                                      "straight distance to where it was made at c",
         "stop_tag_deposit": "S6: the energy a muon leaves in a counter is its mean restricted loss (delta rays above "
                             "1 MeV leave the counter) over its path at the |p| where it entered, at most its kinetic "
                             "energy there, and all of it in the box where it stops: no Landau fluctuations, no deltas "
@@ -36,6 +42,15 @@ W11 = Workflow(
         "stop_tag_energy_threshold": "S6: a counter is lit when that deposit reaches the rule's threshold in MeV: no "
                                      "light yield, attenuation along the bar, photo-statistics or electronics, and "
                                      "the counter's time is the muon's arrival at it",
+        "capture_products_library": "S6 (capture-rescore): a mu- nuclear capture lights the module with the "
+                                    "probability Geant4 (stopper/g4/mucap, ShieldingM, the stack alone in air, every "
+                                    "capture product transported) gives for captures in the stop's layer, at the "
+                                    "capture time plus the offset of a pulsing Geant4 capture drawn in that layer; a "
+                                    "counter lights when its deposits (raw by default, Birks-quenched with "
+                                    "capture-library --energy edep_q) collected over the rule's window reach the "
+                                    "rule's threshold, at that crossing time; no dependence on the stop's place within the layer beyond the "
+                                    "gun's population average, and no pulse from products later than g4mucap's "
+                                    "tmax_ns (default 25 us of global time after the stop)",
         "electron_air_to_envelope": "S3b: from the stopper to the tracker envelope the decay electron goes straight "
                                     "through air only, with the fluctuated electron loss of trkfastsim "
                                     "fieldsteps.electron_loss and no scattering: frames, supports and other material "

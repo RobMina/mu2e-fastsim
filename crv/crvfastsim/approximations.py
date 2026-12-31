@@ -30,6 +30,29 @@ WORKFLOW = Workflow(
             fidelity="full_length", alternative=PORT,
             stock="full-length pulse fit port (reco.pulsefit.reconstruct_full; stock Minuit oracle reco.stockfit)",
             switch="runchain --jax (absent: NumPy response, full-length fit)"),
+        Approximation(
+            "photon_float", "with --jax in a float64 chain: the photon kernels (substep positions and times, arrival "
+            "and delay draws, arrival times) in the device float, or in float32 with the times widened back; float32 "
+            "is a new random stream of the same model (other photons) with float32 rounding of the arrival times "
+            "(about 1e-7 relative, 8 ps at 100 us); in a float32 chain both levels are the same",
+            levels=("device", "float32"), default="device", sets={"float32": {"photon_float": "float32"}},
+            fidelity="device", alternative=PORT,
+            stock="the device photon kernels in the chain's float (scint-fibre-fastsim arrivals_jax; float64 chain: "
+                  "every photon in float64)",
+            switch="runchain --photon-float float32 (with --jax; not --fused-response)"),
+        Approximation(
+            "photon_substeps",
+            "with --jax: photon kernel A per 0.1 mm substep, or per group of 4 or 10 substeps taken as one at the "
+            "group centre with the group's photon numbers (row totals kept); the emission points along a step are "
+            "quantised to 0.4 or 1 mm (table bins, scintillator and fibre membership, emission time): a new random "
+            "stream with about 4 or 10 times fewer kernel-A substeps. The default, auto, is group4 when the device "
+            "float is float64 (the W5 float64 default, decision 2026-12-27: validity 12/12) and per substep otherwise",
+            levels=("auto", "substep", "group4", "group10"), default="auto",
+            sets={"substep": {"photon_stride": 1}, "group4": {"photon_stride": 4}, "group10": {"photon_stride": 10}},
+            fidelity="substep", alternative=PORT,
+            stock="the device photon kernels per 0.1 mm substep (scint-fibre-fastsim arrivals_jax), as the stock "
+                  "photon stage",
+            switch="runchain --photon-stride 1, 4 or 10 (with --jax; not --fused-response)"),
     ),
     fixed={
         "straight_line_transport": "Geant4 transport; the stock-equivalent input is " + STEPS_INPUT,

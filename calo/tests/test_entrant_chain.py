@@ -204,6 +204,85 @@ def test_nearest_k1_argmin_picks_the_lexsort_donors(library, dtype):
         assert (out[0][0][:300] >= 0).sum() > 0
 
 
+def _sample(lb, qd, u):
+    import dataclasses
+    return jax.tree_util.tree_map(np.asarray, jax.jit(
+        lambda arrays, q, u: ec.sample_entrants(dataclasses.replace(lb, arrays=arrays), q, u, return_far=True))(
+            lb.arrays, qd, jnp.asarray(u)))
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_window_tiers_give_the_same_donors(library, dtype, monkeypatch):
+    """window_tiers (exact): the same donors, fallback, edge and far flags as the full window, for plans that fit and
+    plans too narrow (the full window), several distances and both far rules, with both paths seen taken (hepsimlib's
+    diagnostics); refused off the nearest k=1 rule and for malformed plans; without hepsimlib's tiered search the
+    option is refused (fail-closed)."""
+    import inspect
+    from hepsimlib import donors as D
+    query = _queries(300, seed=21)
+    u = np.random.default_rng(23).random(320)
+    q, _ = _batch(query, 320)
+    qd = {kk: jnp.asarray(v) for kk, v in q.items()}
+    kw = dict(key_neighbors=3, selection="nearest", nearest_k=1, dtype=dtype)
+    if not hasattr(D, "nearest_in_window_tiered_jax"):
+        with pytest.raises(RuntimeError, match="window_tiers"):
+            ec.pack_entrants(library, max_entry_distance=20.0, window_tiers=((0.4, 0.25),), **kw)
+        pytest.skip("hepsimlib without nearest_in_window_tiered_jax: refusal checked, tiers untested")
+    paths = []
+    diagnostics = "diagnostics" in inspect.signature(D.nearest_in_window_tiered_jax).parameters
+    if diagnostics:
+        orig = D.nearest_in_window_tiered_jax
+
+        def spy(*args, **kwargs):   # records which path (tiers or the full-window fallback) each call took
+            nearest, far, fits = orig(*args, diagnostics=True, **kwargs)
+            jax.debug.callback(lambda f: paths.append(bool(f)), fits)
+            return nearest, far
+        monkeypatch.setattr(D, "nearest_in_window_tiered_jax", spy)
+    tiered = 0
+    for dmax, far in ((5.0, "g4"), (20.0, "cell"), (80.0, "g4")):
+        ref = _sample(ec.pack_entrants(library, max_entry_distance=dmax, far=far, **kw), qd, u)
+        for plan in (((0.4, 0.25),), ((0.4, 0.25), (0.3, 0.75)), ((0.95, 0.01),)):
+            lib = ec.pack_entrants(library, max_entry_distance=dmax, far=far, window_tiers=plan, **kw)
+            tiered += lib.meta["window_tiers"] is not None
+            for got, want in zip(_sample(lib, qd, u), ref):
+                np.testing.assert_array_equal(got, want)
+    assert tiered >= 3
+    if diagnostics:
+        assert True in paths and False in paths, paths   # the tiers ran, and so did the fallback
+    for bad in (((0.5, 1.0),), ((0.6, 0.2), (0.5, 0.4)), ((0.3, 0.5), (0.3, 0.4)), ()):
+        with pytest.raises(ValueError, match="window_tiers"):
+            ec.pack_entrants(library, max_entry_distance=20.0, window_tiers=bad, **kw)
+    with pytest.raises(ValueError, match="window_tiers"):
+        ec.pack_entrants(library, max_entry_distance=20.0, window_tiers=((0.4, 0.25),),
+                         **dict(kw, nearest_k=3))
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_feature_float_library(library, dtype):
+    """feature_float="library" (approximation entry_features_float): in a float64 chain the same draws as the
+    default; in a float32 chain the entry features and distances in float32 pick the same donor for nearly every
+    entrant (rounding moves only near ties); other values are refused."""
+    query = _queries(300, seed=25)
+    u = np.random.default_rng(27).random(320)
+    q, _ = _batch(query, 320)
+    qd = {kk: jnp.asarray(v) for kk, v in q.items()}
+    kw = dict(key_neighbors=3, selection="nearest", nearest_k=1, max_entry_distance=20.0, far="cell", dtype=dtype)
+    ref = _sample(ec.pack_entrants(library, **kw), qd, u)
+    lib = ec.pack_entrants(library, feature_float="library", **kw)
+    assert lib.meta["feature_float"] == "library" and lib.arrays["near_key"].dtype == np.dtype(dtype)
+    got = _sample(lib, qd, u)
+    if np.dtype(dtype) == np.float64:
+        for g, w in zip(got, ref):
+            np.testing.assert_array_equal(g, w)
+    else:
+        valid = np.asarray(q["valid"])
+        same = (got[0] == ref[0])[valid]
+        assert same.mean() >= 0.95 and (ref[0][valid] >= 0).sum() > 0
+        np.testing.assert_array_equal(got[3], ref[3])                        # entry-disk slot
+    with pytest.raises(ValueError, match="feature_float"):
+        ec.pack_entrants(library, feature_float="float32", **kw)
+
+
 def test_nearest_distance_counts_the_half_turn_image():
     """entry_distance2: the 180-degree image of a donor is at distance 0; front distances are chords on the face,
     inner-edge distances sqrt(dz^2 + (rho dphi)^2) with dphi folded into [-pi/2, pi/2]."""
@@ -574,8 +653,15 @@ def test_w7_default_settings_match_the_bench():
     assert sig["key_neighbors"].default == ec.W7_DEFAULT["key_neighbors"] == 8
     assert sig["placement"].default == ec.W7_DEFAULT["placement"] == "crystal"
     assert ec.W7_DEFAULT["d_edge"] == 0.0 and ec.W7_DEFAULT["psi_bins"] is None
-    for k, v in (("selection", "nearest"), ("far", "cell"), ("nearest_k", 1), ("max_entry_distance", 20.0)):
+    for k, v in (("selection", "nearest"), ("far", "cell"), ("nearest_k", 1), ("max_entry_distance", 20.0),
+                 ("window_tiers", "default")):
         assert sig[k].default == ec.W7_DEFAULT[k] == v
+    assert ec.resolve_window_tiers("default") == ec.W7_WINDOW_TIERS == ((0.4, 0.25), (0.3, 0.75))
+    assert ec.resolve_window_tiers("default", nearest_k=3) is None
+    assert ec.resolve_window_tiers("default", selection="cell") is None
+    assert ec.resolve_window_tiers("off") is None and ec.resolve_window_tiers(None) is None
+    with pytest.raises(ValueError, match="window_tiers"):
+        ec.resolve_window_tiers("on")
     assert len(ec.W7_LIBRARY_HASH) == 64 and ec.W7_LIBRARY_HASH.startswith("406bd7b4")
 
 
@@ -617,6 +703,7 @@ def test_w7_arm_writes_the_scoring_clusters(tmp_path, monkeypatch):
         assert [c["failed_events_skipped"] for c in s["census"]] == [0, 1]
         assert s["stats"]["draws"] == 6 and not s["w7_library"] and not any(s["overflow"].values())
         assert s["settings"] == {k: v for k, v in ec.W7_DEFAULT.items() if k != "psi_bins"}
+        assert "window_tiers_plan" in s                 # the resolved plan (None when the window is too small)
         ids = {tuple(r) for r in z["all_ids"]}
         assert len(z["ids"]) == len(z["energy"]) and all(tuple(r) in ids for r in z["ids"])
     # the nearest rule with Geant4 steps for far entrants: each entrant finds its own library entry (distance 0)
